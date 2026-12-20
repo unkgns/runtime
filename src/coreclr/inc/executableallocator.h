@@ -17,6 +17,12 @@
 
 //#define LOG_EXECUTABLE_ALLOCATOR_STATISTICS
 
+#if defined(TARGET_HORIZ) && (defined(__SWITCH2__) || defined(TARGET_HORIZ_MIRROR))
+// Switch 2 (ounce) exposes a non-coherent staging buffer as its writable JIT alias;
+// publish staged writes to RX whenever ExecutableWriterHolder unmaps.
+#define HORIZ_STAGED_CODE_ALIAS 1
+#endif
+
 // This class is responsible for allocation of all the executable memory in the runtime.
 class ExecutableAllocator
 {
@@ -213,6 +219,11 @@ public:
     // Return the ExecuteAllocator singleton instance
     static ExecutableAllocator* Instance();
 
+#ifdef FEATURE_SEPARATE_DATA_RESERVATIONS
+    // Return true if the address lies in memory reserved by this allocator.
+    bool Owns(void* pRX);
+#endif
+
     // Initialize the static members of the Executable allocator and allocate
     // and initialize the instance of it.
     static HRESULT StaticInitialize(FatalErrorHandler fatalErrorHandler);
@@ -266,6 +277,11 @@ public:
     // Unmap the RW mapping at the specified address
     void UnmapRW(void* pRW);
 
+#ifdef HORIZ_STAGED_CODE_ALIAS
+    // Publish writes made to a non-coherent RW staging alias into RX
+    static void PublishRW(void* pRW, size_t size);
+#endif
+
     // Allocate thunks from a template. pTemplate is the return value from CreateTemplate
     void* AllocateThunksFromTemplate(void *pTemplate, size_t templateSize, void (*dataPageGenerator)(uint8_t* pageBase, size_t size));
 
@@ -289,6 +305,9 @@ class ExecutableWriterHolder
 {
     T *m_addressRX;
     T *m_addressRW;
+#ifdef HORIZ_STAGED_CODE_ALIAS
+    size_t m_size;
+#endif
 
     void Move(ExecutableWriterHolder& other)
     {
@@ -296,6 +315,10 @@ class ExecutableWriterHolder
         m_addressRW = other.m_addressRW;
         other.m_addressRX = NULL;
         other.m_addressRW = NULL;
+#ifdef HORIZ_STAGED_CODE_ALIAS
+        m_size = other.m_size;
+        other.m_size = 0;
+#endif
     }
 
     void Unmap()
@@ -308,6 +331,12 @@ class ExecutableWriterHolder
 #else
         if (m_addressRX != m_addressRW)
         {
+#ifdef HORIZ_STAGED_CODE_ALIAS
+            if (m_size != 0)
+            {
+                ExecutableAllocator::PublishRW((void*)m_addressRW, m_size);
+            }
+#endif
             ExecutableAllocator::Instance()->UnmapRW((void*)m_addressRW);
         }
 #endif
@@ -330,12 +359,18 @@ public:
     }
 
     ExecutableWriterHolder() : m_addressRX(nullptr), m_addressRW(nullptr)
+#ifdef HORIZ_STAGED_CODE_ALIAS
+        , m_size(0)
+#endif
     {
     }
 
     ExecutableWriterHolder(T* addressRX, size_t size, ExecutableAllocator::CacheableMapping cacheMapping = ExecutableAllocator::AddToCache)
     {
         m_addressRX = addressRX;
+#ifdef HORIZ_STAGED_CODE_ALIAS
+        m_size = size;
+#endif
 #if defined(HOST_APPLE) && defined(HOST_ARM64)
         m_addressRW = addressRX;
         PAL_JitWriteProtect(true);
@@ -373,5 +408,39 @@ public:
 #else
 #define ExecutableWriterHolder ExecutableWriterHolderNoLog
 #endif
+
+// Write access to the data of an interleaved stub (precodes, call counting stubs).
+// The data pages are normally mapped read-write at their address. With
+// FEATURE_SEPARATE_DATA_RESERVATIONS, everything committed by the executable
+// allocator is mapped read-execute, so the data is written through its RW alias.
+template<typename T>
+class StubDataWriterHolder
+{
+#ifdef FEATURE_SEPARATE_DATA_RESERVATIONS
+    ExecutableWriterHolderNoLog<T> m_writer;
+public:
+    StubDataWriterHolder(T* data, size_t size = sizeof(T))
+        : m_writer(data, size, ExecutableAllocator::DoNotAddToCache)
+    {
+    }
+
+    T* GetRW() const
+    {
+        return m_writer.GetRW();
+    }
+#else
+    T* m_data;
+public:
+    StubDataWriterHolder(T* data, size_t size = sizeof(T))
+        : m_data(data)
+    {
+    }
+
+    T* GetRW() const
+    {
+        return m_data;
+    }
+#endif
+};
 
 #endif // !DACCESS_COMPILE
