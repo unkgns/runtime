@@ -31,6 +31,16 @@
 #include <sys/swap.h>
 #endif
 
+#if defined(TARGET_HORIZ) && !defined(TARGET_HORIZ_MIRROR)
+#include "horiz_host.h"
+extern "C"
+{
+#include <switch/result.h>
+#include <switch/kernel/svc.h>
+uint64_t heapGetFreeSize(void) __attribute__((weak));
+}
+#endif
+
 #ifdef __linux__
 #include <linux/membarrier.h>
 #include <sys/syscall.h>
@@ -122,7 +132,7 @@ typedef cpuset_t cpu_set_t;
 #include "globals.h"
 #include "cgroup.h"
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && (!defined(TARGET_HORIZ) || defined(TARGET_HORIZ_MIRROR))
 #if HAVE_SYSCONF && HAVE__SC_AVPHYS_PAGES
 #define SYSCONF_PAGES _SC_AVPHYS_PAGES
 #elif HAVE_SYSCONF && HAVE__SC_PHYS_PAGES
@@ -130,7 +140,7 @@ typedef cpuset_t cpu_set_t;
 #else
 #error Dont know how to get page-size on this architecture!
 #endif
-#endif // __APPLE__
+#endif // !__APPLE__ && (!TARGET_HORIZ || TARGET_HORIZ_MIRROR)
 
 #if defined(HOST_ARM) || defined(HOST_ARM64) || defined(HOST_LOONGARCH64) || defined(HOST_RISCV64)
 #define SYSCONF_GET_NUMPROCS _SC_NPROCESSORS_CONF
@@ -210,12 +220,17 @@ static size_t g_kern_memorystatus_level_mib_length = 0;
 //  true if it has succeeded, false if it has failed
 bool GCToOSInterface::Initialize()
 {
+#ifdef TARGET_HORIZ
+    g_pageSizeUnixInl = 0x1000;
+    int cpuCount = minipal_get_cpu_max_possible_count();
+#else
     int pageSize = sysconf( _SC_PAGE_SIZE );
 
     g_pageSizeUnixInl = uint32_t((pageSize > 0) ? pageSize : 0x1000);
 
     // Calculate and cache the number of processors on this machine
     int cpuCount = sysconf(SYSCONF_GET_NUMPROCS);
+#endif
     if (cpuCount == -1)
     {
         return false;
@@ -245,7 +260,7 @@ bool GCToOSInterface::Initialize()
     {
         s_flushUsingMemBarrier = TRUE;
     }
-#ifndef TARGET_APPLE
+#if !defined(TARGET_APPLE) && !defined(TARGET_HORIZ)
     else
     {
         assert(g_helperPage == 0);
@@ -277,7 +292,7 @@ bool GCToOSInterface::Initialize()
             return false;
         }
     }
-#endif // !TARGET_APPLE
+#endif // !TARGET_APPLE && !TARGET_HORIZ
 #endif // !TARGET_WASM
 
     InitializeCGroup();
@@ -371,6 +386,15 @@ bool GCToOSInterface::Initialize()
     {
         return false;
     }
+#elif defined(TARGET_HORIZ) && !defined(TARGET_HORIZ_MIRROR)
+    // The memory the system grants to the application
+    u64 totalMemorySize;
+    if (R_FAILED(svcGetInfo(&totalMemorySize, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)))
+    {
+        return false;
+    }
+
+    g_totalPhysicalMemSize = totalMemorySize;
 #else // HAVE_SYSCTL
 #error "Don't know how to get total physical memory on this platform"
 #endif // HAVE_SYSCTL
@@ -383,12 +407,14 @@ bool GCToOSInterface::Initialize()
 // Shutdown the interface implementation
 void GCToOSInterface::Shutdown()
 {
+#ifndef TARGET_HORIZ
     int ret = munlock(g_helperPage, OS_PAGE_SIZE);
     assert(ret == 0);
     ret = pthread_mutex_destroy(&g_flushProcessWriteBuffersMutex);
     assert(ret == 0);
 
     munmap(g_helperPage, OS_PAGE_SIZE);
+#endif // !TARGET_HORIZ
 
     CleanupCGroup();
 }
@@ -442,7 +468,10 @@ bool GCToOSInterface::CanGetCurrentProcessorNumber()
 // Flush write buffers of processors that are executing threads of the current process
 void GCToOSInterface::FlushProcessWriteBuffers()
 {
-#ifndef TARGET_WASM
+#if defined(TARGET_HORIZ) && !defined(TARGET_HORIZ_MIRROR)
+    // Implemented by the PAL, which knows the threads to interrupt
+    horiz_flush_process_write_buffers();
+#elif !defined(TARGET_WASM)
 #if defined(__linux__) || HAVE_SYS_MEMBARRIER_H
     if (s_flushUsingMemBarrier)
     {
@@ -575,9 +604,109 @@ void GCToOSInterface::YieldThread(uint32_t switchCount)
 //  committing - memory will be comitted
 // Return:
 //  Starting virtual address of the reserved range
+#ifdef TARGET_HORIZ
+namespace
+{
+    constexpr size_t HorizMaxDirectAlign = 64 * 1024;
+    constexpr size_t HorizOverAlignedSlots = 16;
+
+    struct HorizOverAlignedEntry
+    {
+        void* aligned;
+        void* raw;
+    };
+
+    pthread_mutex_t g_horizOverAlignedLock = PTHREAD_MUTEX_INITIALIZER;
+    HorizOverAlignedEntry g_horizOverAligned[HorizOverAlignedSlots];
+
+    void* HorizAllocAlignedZeroed(size_t size, size_t alignment)
+    {
+        if (alignment < OS_PAGE_SIZE)
+        {
+            alignment = OS_PAGE_SIZE;
+        }
+
+        void* pRetVal = nullptr;
+        if (alignment <= HorizMaxDirectAlign)
+        {
+            if (posix_memalign(&pRetVal, alignment, size) != 0 || pRetVal == nullptr)
+            {
+                return nullptr;
+            }
+        }
+        else
+        {
+            // Keep large-alignment reservations inside mimalloc's main arena rather than
+            // triggering its OS-alignment path (alignment > 64 KiB).
+            if (size > SIZE_MAX - alignment)
+            {
+                return nullptr;
+            }
+            void* raw = malloc(size + alignment);
+            if (raw == nullptr)
+            {
+                return nullptr;
+            }
+            uintptr_t alignedAddr = (reinterpret_cast<uintptr_t>(raw) + alignment - 1) & ~(alignment - 1);
+            pRetVal = reinterpret_cast<void*>(alignedAddr);
+
+            bool stored = false;
+            pthread_mutex_lock(&g_horizOverAlignedLock);
+            for (size_t i = 0; i < HorizOverAlignedSlots; i++)
+            {
+                if (g_horizOverAligned[i].aligned == nullptr)
+                {
+                    g_horizOverAligned[i].aligned = pRetVal;
+                    g_horizOverAligned[i].raw = raw;
+                    stored = true;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_horizOverAlignedLock);
+            if (!stored)
+            {
+                free(raw);
+                return nullptr;
+            }
+        }
+
+        memset(pRetVal, 0, size);
+        return pRetVal;
+    }
+
+    void HorizFreeAligned(void* address)
+    {
+        if (address == nullptr)
+        {
+            return;
+        }
+
+        void* rawToFree = address;
+        pthread_mutex_lock(&g_horizOverAlignedLock);
+        for (size_t i = 0; i < HorizOverAlignedSlots; i++)
+        {
+            if (g_horizOverAligned[i].aligned == address)
+            {
+                rawToFree = g_horizOverAligned[i].raw;
+                g_horizOverAligned[i].aligned = nullptr;
+                g_horizOverAligned[i].raw = nullptr;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_horizOverAlignedLock);
+        free(rawToFree);
+    }
+}
+#endif // TARGET_HORIZ
+
 static void* VirtualReserveInner(size_t size, size_t alignment, uint32_t flags, uint32_t hugePagesFlag, bool committing)
 {
     assert(!(flags & VirtualReserveFlags::WriteWatch) && "WriteWatch not supported on Unix");
+#ifdef TARGET_HORIZ
+    (void)hugePagesFlag;
+    (void)committing;
+    return HorizAllocAlignedZeroed(size, alignment);
+#else
     if (alignment < OS_PAGE_SIZE)
     {
         alignment = OS_PAGE_SIZE;
@@ -619,6 +748,7 @@ static void* VirtualReserveInner(size_t size, size_t alignment, uint32_t flags, 
     }
 
     return NULL; // return NULL if mmap failed
+#endif // TARGET_HORIZ
 }
 
 // Reserve virtual memory range.
@@ -642,9 +772,15 @@ void* GCToOSInterface::VirtualReserve(size_t size, size_t alignment, uint32_t fl
 //  true if it has succeeded, false if it has failed
 bool GCToOSInterface::VirtualRelease(void* address, size_t size)
 {
+#ifdef TARGET_HORIZ
+    (void)size;
+    HorizFreeAligned(address);
+    return true;
+#else
     int ret = munmap(address, size);
 
     return (ret == 0);
+#endif
 }
 
 // Commit virtual memory range. It must be part of a range reserved using VirtualReserve.
@@ -656,13 +792,16 @@ bool GCToOSInterface::VirtualRelease(void* address, size_t size)
 //  true if it has succeeded, false if it has failed
 static bool VirtualCommitInner(void* address, size_t size, uint16_t node, bool newMemory)
 {
-#ifndef TARGET_WASM
-    bool success = mprotect(address, size, PROT_WRITE | PROT_READ) == 0;
+#if defined(TARGET_WASM) || defined(TARGET_HORIZ)
+    (void)address;
+    (void)size;
+    (void)node;
+    (void)newMemory;
+    return true;
 #else
-    bool success = true;
-#endif // !TARGET_WASM
+    bool success = mprotect(address, size, PROT_WRITE | PROT_READ) == 0;
 
-#if defined(MADV_DONTDUMP) && !defined(TARGET_WASM)
+#if defined(MADV_DONTDUMP)
     if (success && !newMemory)
     {
         // Include committed memory in coredump. New memory is included by default.
@@ -691,6 +830,7 @@ static bool VirtualCommitInner(void* address, size_t size, uint16_t node, bool n
 #endif // TARGET_LINUX
 
     return success;
+#endif // TARGET_WASM || TARGET_HORIZ
 }
 
 // Commit virtual memory range. It must be part of a range reserved using VirtualReserve.
@@ -736,6 +876,11 @@ void* GCToOSInterface::VirtualReserveAndCommitLargePages(size_t size, uint16_t n
 //  true if it has succeeded, false if it has failed
 bool GCToOSInterface::VirtualDecommit(void* address, size_t size)
 {
+#ifdef TARGET_HORIZ
+    // Horizon cannot uncommit backing pages; zero the range for bookkeeping reuse.
+    memset(address, 0, size);
+    return true;
+#else
     // TODO: This can fail, however the GC does not handle the failure gracefully
     // Explicitly calling mmap instead of mprotect here makes it
     // that much more clear to the operating system that we no
@@ -756,6 +901,7 @@ bool GCToOSInterface::VirtualDecommit(void* address, size_t size)
 #endif
 
     return  bRetVal;
+#endif // TARGET_HORIZ
 }
 
 // Reset virtual memory range. Indicates that data in the memory range specified by address and size is no
@@ -768,6 +914,12 @@ bool GCToOSInterface::VirtualDecommit(void* address, size_t size)
 //  true if it has succeeded, false if it has failed
 bool GCToOSInterface::VirtualReset(void * address, size_t size, bool unlock)
 {
+#ifdef TARGET_HORIZ
+    (void)address;
+    (void)size;
+    (void)unlock;
+    return false;
+#else
     int st = EINVAL;
 
 #ifdef MADV_DONTDUMP
@@ -786,6 +938,7 @@ bool GCToOSInterface::VirtualReset(void * address, size_t size, bool unlock)
 #endif // MADV_FREE
 
     return (st == 0);
+#endif // TARGET_HORIZ
 }
 
 // Check if the OS supports write watching
@@ -819,6 +972,7 @@ bool GCToOSInterface::GetWriteWatch(bool resetState, void* address, size_t size,
     return false;
 }
 
+#ifndef TARGET_HORIZ // Horizon has no procfs, sysfs or control groups (and newlib no getline)
 bool ReadMemoryValueFromFile(const char* filename, uint64_t* val)
 {
     bool result = false;
@@ -866,13 +1020,14 @@ done:
     free(line);
     return result;
 }
+#endif // !TARGET_HORIZ
 
 static void GetLogicalProcessorCacheSizeFromSysConf(size_t* cacheLevel, size_t* cacheSize)
 {
     assert (cacheLevel != nullptr);
     assert (cacheSize != nullptr);
 
-#if defined(_SC_LEVEL1_DCACHE_SIZE) || defined(_SC_LEVEL2_CACHE_SIZE) || defined(_SC_LEVEL3_CACHE_SIZE) || defined(_SC_LEVEL4_CACHE_SIZE)
+#if !defined(TARGET_HORIZ) && (defined(_SC_LEVEL1_DCACHE_SIZE) || defined(_SC_LEVEL2_CACHE_SIZE) || defined(_SC_LEVEL3_CACHE_SIZE) || defined(_SC_LEVEL4_CACHE_SIZE))
     const int cacheLevelNames[] =
     {
         _SC_LEVEL1_DCACHE_SIZE,
@@ -1035,7 +1190,7 @@ static uint64_t GetMemorySizeMultiplier(char units)
     return 1;
 }
 
-#if !defined(__APPLE__) && !defined(__HAIKU__)
+#if !defined(__APPLE__) && !defined(__HAIKU__) && (!defined(TARGET_HORIZ) || defined(TARGET_HORIZ_MIRROR))
 // Try to read the MemAvailable entry from /proc/meminfo.
 // Return true if the /proc/meminfo existed, the entry was present and we were able to parse it.
 static bool ReadMemAvailable(uint64_t* memAvailable)
@@ -1068,7 +1223,7 @@ static bool ReadMemAvailable(uint64_t* memAvailable)
 
     return foundMemAvailable;
 }
-#endif // !defined(__APPLE__) && !defined(__HAIKU__)
+#endif // !defined(__APPLE__) && !defined(__HAIKU__) && (!defined(TARGET_HORIZ) || defined(TARGET_HORIZ_MIRROR))
 
 // Get size of the largest cache on the processor die
 // Parameters:
@@ -1216,6 +1371,11 @@ static size_t GetCurrentVirtualMemorySize()
 //  non zero if it has succeeded, GetVirtualMemoryMaxAddress() if not available
 size_t GCToOSInterface::GetVirtualMemoryLimit()
 {
+#if defined(TARGET_HORIZ) && !defined(TARGET_HORIZ_MIRROR)
+    return static_cast<size_t>(g_totalPhysicalMemSize);
+#elif defined(TARGET_HORIZ_MIRROR)
+    return static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(g_totalPhysicalMemSize), 4ULL << 30));
+#else
     rlimit addressSpaceLimit;
     if ((getrlimit(RLIMIT_AS, &addressSpaceLimit) == 0) && (addressSpaceLimit.rlim_cur != RLIM_INFINITY))
     {
@@ -1224,6 +1384,7 @@ size_t GCToOSInterface::GetVirtualMemoryLimit()
 
     // No virtual memory limit
     return GetVirtualMemoryMaxAddress();
+#endif // TARGET_HORIZ
 }
 
 // Return the maximum address of the of the virtual address space of this process.
@@ -1307,6 +1468,16 @@ uint64_t GetAvailablePhysicalMemory()
     if (get_system_info(&info) == B_OK)
     {
         available = info.free_memory;
+    }
+#elif defined(TARGET_HORIZ) && !defined(TARGET_HORIZ_MIRROR)
+    uint64_t used = 0;
+    if (R_SUCCEEDED(svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) && used < (uint64_t)g_totalPhysicalMemSize)
+    {
+        available = g_totalPhysicalMemSize - used;
+    }
+    if (&heapGetFreeSize != nullptr)
+    {
+        available += heapGetFreeSize();
     }
 #else // Linux
     static volatile bool tryReadMemInfo = true;

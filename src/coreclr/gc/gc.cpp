@@ -1993,7 +1993,7 @@ size_t align_on_segment_hard_limit (size_t add)
 
 #ifdef SERVER_GC
 
-#ifdef HOST_64BIT
+#if defined(HOST_64BIT) && !defined(TARGET_HORIZ)
 
 #define INITIAL_ALLOC ((size_t)((size_t)4*1024*1024*1024))
 #define LHEAP_ALLOC   ((size_t)(1024*1024*256))
@@ -2003,11 +2003,11 @@ size_t align_on_segment_hard_limit (size_t add)
 #define INITIAL_ALLOC ((size_t)(1024*1024*64))
 #define LHEAP_ALLOC   ((size_t)(1024*1024*32))
 
-#endif  // HOST_64BIT
+#endif  // HOST_64BIT && !TARGET_HORIZ
 
 #else //SERVER_GC
 
-#ifdef HOST_64BIT
+#if defined(HOST_64BIT) && !defined(TARGET_HORIZ)
 
 #define INITIAL_ALLOC ((size_t)(1024*1024*256))
 #define LHEAP_ALLOC   ((size_t)(1024*1024*128))
@@ -2017,7 +2017,7 @@ size_t align_on_segment_hard_limit (size_t add)
 #define INITIAL_ALLOC ((size_t)(1024*1024*16))
 #define LHEAP_ALLOC   ((size_t)(1024*1024*16))
 
-#endif  // HOST_64BIT
+#endif  // HOST_64BIT && !TARGET_HORIZ
 
 #endif //SERVER_GC
 
@@ -2886,6 +2886,7 @@ size_t gc_heap::eph_gen_starts_size = 0;
 heap_segment* gc_heap::segment_standby_list;
 #endif //USE_REGIONS
 bool          gc_heap::use_large_pages_p = 0;
+bool          gc_heap::never_decommit_p = 0;
 #ifdef HEAP_BALANCE_INSTRUMENTATION
 size_t        gc_heap::last_gc_end_time_us = 0;
 #endif //HEAP_BALANCE_INSTRUMENTATION
@@ -7531,8 +7532,9 @@ bool gc_heap::virtual_commit (void* address, size_t size, int bucket, int h_numb
     }
 
     // If it's a valid heap number it means it's commiting for memory on the GC heap.
-    // In addition if large pages is enabled, we set commit_succeeded_p to true because memory is already committed.
-    bool commit_succeeded_p = ((h_number >= 0) ? (use_large_pages_p ? true :
+    // In addition if never-decommit is enabled (which is implied by large pages), we
+    // set commit_succeeded_p to true because memory is already committed.
+    bool commit_succeeded_p = ((h_number >= 0) ? (never_decommit_p ? true :
                               virtual_alloc_commit_for_heap (address, size, h_number)) :
                               GCToOSInterface::VirtualCommit(address, size));
 
@@ -7594,7 +7596,7 @@ void gc_heap::reduce_committed_bytes (void* address, size_t size, int bucket, in
     }
 }
 
-bool gc_heap::virtual_decommit (void* address, size_t size, int bucket, int h_number, void* end_of_data)
+bool gc_heap::virtual_decommit (void* address, size_t size, int bucket, int h_number)
 {
     /**
      * Here are all possible cases for the decommits:
@@ -7607,15 +7609,11 @@ bool gc_heap::virtual_decommit (void* address, size_t size, int bucket, int h_nu
     assert (heap_hard_limit == 0);
 #endif //!HOST_64BIT
 
-    bool decommit_succeeded_p = ((bucket != recorded_committed_bookkeeping_bucket) && use_large_pages_p) ? true : GCToOSInterface::VirtualDecommit (address, size);
+    assert (!never_decommit_p ||
+            bucket == recorded_committed_bookkeeping_bucket ||
+            bucket == recorded_committed_mark_array_bucket);
 
-    // Large pages: the decommit above is a no-op so memory retains stale data.
-    // Clear up to end_of_data if the caller provided it so that the heap never
-    // observes leftover object references after the region is reused.
-    if (use_large_pages_p && (end_of_data != nullptr) && (end_of_data > address))
-    {
-        memclr ((uint8_t*)address, (uint8_t*)end_of_data - (uint8_t*)address);
-    }
+    bool decommit_succeeded_p = GCToOSInterface::VirtualDecommit (address, size);
 
     reduce_committed_bytes (address, size, bucket, h_number, decommit_succeeded_p);
 
@@ -12436,7 +12434,7 @@ void gc_heap::clear_gen1_cards()
 heap_segment* gc_heap::make_heap_segment (uint8_t* new_pages, size_t size, gc_heap* hp, int gen_num)
 {
     gc_oh_num oh = gen_to_oh (gen_num);
-    size_t initial_commit = use_large_pages_p ? size : SEGMENT_INITIAL_COMMIT;
+    size_t initial_commit = never_decommit_p ? size : SEGMENT_INITIAL_COMMIT;
     int h_number =
 #ifdef MULTIPLE_HEAPS
         hp->heap_number;
@@ -12610,7 +12608,7 @@ void gc_heap::reset_heap_segment_pages (heap_segment* seg)
 void gc_heap::decommit_heap_segment_pages (heap_segment* seg,
                                            size_t extra_space)
 {
-    if (use_large_pages_p)
+    if (never_decommit_p)
         return;
 
     uint8_t*  page_start = align_on_page (heap_segment_allocated(seg));
@@ -12628,7 +12626,7 @@ void gc_heap::decommit_heap_segment_pages (heap_segment* seg,
 size_t gc_heap::decommit_heap_segment_pages_worker (heap_segment* seg,
                                                     uint8_t* new_committed)
 {
-    assert (!use_large_pages_p);
+    assert (!never_decommit_p);
     uint8_t* page_start = align_on_page (new_committed);
     ptrdiff_t size = heap_segment_committed (seg) - page_start;
     if (size > 0)
@@ -12657,12 +12655,11 @@ size_t gc_heap::decommit_heap_segment_pages_worker (heap_segment* seg,
 //decommit all pages except one or 2
 void gc_heap::decommit_heap_segment (heap_segment* seg)
 {
-#ifdef USE_REGIONS
-    if (use_large_pages_p)
+    if (never_decommit_p)
     {
         return;
     }
-
+#ifdef USE_REGIONS
     if (!dt_high_memory_load_p())
     {
         return;
@@ -13495,32 +13492,35 @@ void gc_heap::distribute_free_regions()
         while (decommit_step(DECOMMIT_TIME_STEP_MILLISECONDS))
         {
         }
+        if (!never_decommit_p)
+        {
 #ifdef MULTIPLE_HEAPS
-        for (int i = 0; i < n_heaps; i++)
-        {
-            gc_heap* hp = g_heaps[i];
-            int hn = i;
-#else //MULTIPLE_HEAPS
-        {
-            gc_heap* hp = pGenGCHeap;
-            int hn  = 0;
-#endif //MULTIPLE_HEAPS
-            for (int i = 0; i < total_generation_count; i++)
+            for (int i = 0; i < n_heaps; i++)
             {
-                generation* generation = hp->generation_of (i);
-                heap_segment* region = heap_segment_rw (generation_start_segment (generation));
-                while (region != nullptr)
+                gc_heap* hp = g_heaps[i];
+                int hn = i;
+#else //MULTIPLE_HEAPS
+            {
+                gc_heap* hp = pGenGCHeap;
+                int hn  = 0;
+#endif //MULTIPLE_HEAPS
+                for (int i = 0; i < total_generation_count; i++)
                 {
-                    uint8_t* aligned_allocated = align_on_page (heap_segment_allocated (region));
-                    size_t end_space = heap_segment_committed (region) - aligned_allocated;
-                    if (end_space > 0)
+                    generation* generation = hp->generation_of (i);
+                    heap_segment* region = heap_segment_rw (generation_start_segment (generation));
+                    while (region != nullptr)
                     {
-                        virtual_decommit (aligned_allocated, end_space, gen_to_oh (i), hn, heap_segment_used (region));
-                        heap_segment_committed (region) = aligned_allocated;
-                        heap_segment_used (region) = min (heap_segment_used (region), heap_segment_committed (region));
-                        assert (heap_segment_committed (region) > heap_segment_mem (region));
+                        uint8_t* aligned_allocated = align_on_page (heap_segment_allocated (region));
+                        size_t end_space = heap_segment_committed (region) - aligned_allocated;
+                        if (end_space > 0)
+                        {
+                            virtual_decommit (aligned_allocated, end_space, gen_to_oh (i), hn);
+                            heap_segment_committed (region) = aligned_allocated;
+                            heap_segment_used (region) = min (heap_segment_used (region), heap_segment_committed (region));
+                            assert (heap_segment_committed (region) > heap_segment_mem (region));
+                        }
+                        region = heap_segment_next_rw (region);
                     }
-                    region = heap_segment_next_rw (region);
                 }
             }
         }
@@ -45084,7 +45084,7 @@ uint8_t* gc_heap::get_smoothed_decommit_target (uint8_t* previous_decommit_targe
 // distribute_free_regions where we are calling estimate_gen_growth.
 void gc_heap::decommit_ephemeral_segment_pages()
 {
-    if (settings.concurrent || use_large_pages_p || (settings.pause_mode == pause_no_gc))
+    if (settings.concurrent || never_decommit_p || (settings.pause_mode == pause_no_gc))
     {
         return;
     }
@@ -45195,15 +45195,15 @@ bool gc_heap::decommit_step (uint64_t step_milliseconds)
             }
         }
     }
-    if (use_large_pages_p)
+    if (never_decommit_p)
     {
         return (decommit_size != 0);
     }
 #endif //USE_REGIONS
 #ifdef MULTIPLE_HEAPS
-    // should never get here for large pages because decommit_ephemeral_segment_pages
-    // will not do anything if use_large_pages_p is true
-    assert(!use_large_pages_p);
+    // should never get here for never-decommit because decommit_ephemeral_segment_pages
+    // will not do anything if never_decommit_p is true
+    assert(!never_decommit_p);
 
     for (int i = 0; i < n_heaps; i++)
     {
@@ -45222,8 +45222,17 @@ size_t gc_heap::decommit_region (heap_segment* region, int bucket, int h_number)
     uint8_t* page_start = align_lower_page (get_region_start (region));
     uint8_t* decommit_end = heap_segment_committed (region);
     size_t decommit_size = decommit_end - page_start;
-    bool decommit_succeeded_p = virtual_decommit (page_start, decommit_size, bucket, h_number);
-    bool require_clearing_memory_p = !decommit_succeeded_p || use_large_pages_p;
+    bool decommit_succeeded_p;
+    if (never_decommit_p)
+    {
+        decommit_succeeded_p = true;
+        reduce_committed_bytes (page_start, decommit_size, bucket, h_number, true);
+    }
+    else
+    {
+        decommit_succeeded_p = virtual_decommit (page_start, decommit_size, bucket, h_number);
+    }
+    bool require_clearing_memory_p = !decommit_succeeded_p || never_decommit_p;
     dprintf (REGIONS_LOG, ("decommitted region %p(%p-%p) (%zu bytes) - success: %d",
         region,
         page_start,
@@ -45232,7 +45241,7 @@ size_t gc_heap::decommit_region (heap_segment* region, int bucket, int h_number)
         decommit_succeeded_p));
     if (require_clearing_memory_p)
     {
-        uint8_t* clear_end = use_large_pages_p ? heap_segment_used (region) : heap_segment_committed (region);
+        uint8_t* clear_end = never_decommit_p ? heap_segment_used (region) : heap_segment_committed (region);
         size_t clear_size = clear_end - page_start;
         memclr (page_start, clear_size);
         heap_segment_used (region) = heap_segment_mem (region);
@@ -45264,7 +45273,7 @@ size_t gc_heap::decommit_region (heap_segment* region, int bucket, int h_number)
     }
 #endif //BACKGROUND_GC
 
-    if (use_large_pages_p)
+    if (never_decommit_p)
     {
         assert (heap_segment_used (region) == heap_segment_mem (region));
     }
@@ -46118,7 +46127,7 @@ CObjectHeader* gc_heap::allocate_uoh_object (size_t jsize, uint32_t flags, int g
 
 void gc_heap::reset_memory (uint8_t* o, size_t sizeo)
 {
-    if (gc_heap::use_large_pages_p)
+    if (gc_heap::never_decommit_p)
         return;
 
     if (sizeo > 128 * 1024)
@@ -53851,6 +53860,12 @@ bool gc_heap::compute_hard_limit()
     heap_hard_limit_oh[poh] = (size_t)GCConfig::GetGCHeapHardLimitPOH();
 
     use_large_pages_p = GCConfig::GetGCLargePages();
+
+#if defined(TARGET_HORIZ) || defined(HOST_WASM) || defined(__wasm__)
+    never_decommit_p = true;
+#else
+    never_decommit_p = use_large_pages_p;
+#endif
 
     if (heap_hard_limit_oh[soh] || heap_hard_limit_oh[loh] || heap_hard_limit_oh[poh])
     {
