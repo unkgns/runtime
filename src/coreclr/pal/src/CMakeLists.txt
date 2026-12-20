@@ -149,12 +149,13 @@ if(NOT CLR_CMAKE_TARGET_APPLE AND NOT CLR_CMAKE_TARGET_ARCH_WASM AND NOT CLR_CMA
 endif(NOT CLR_CMAKE_TARGET_APPLE AND NOT CLR_CMAKE_TARGET_ARCH_WASM AND NOT CLR_CMAKE_TARGET_HORIZ)
 
 if(CLR_CMAKE_TARGET_HORIZ)
-  # Replacements for the debugging, signal and dynamic loading support of
-  # other Unix systems, which Horizon does not have.
+  # Replacements for libunwind and the debugging, signal and dynamic loading
+  # support of other Unix systems, which Horizon does not have.
   list(APPEND PLATFORM_SOURCES
     horiz/debug-horiz.cpp
     horiz/dlfcn-horiz.c
     horiz/signal-horiz.cpp
+    horiz/unwind-horiz.cpp
   )
   if(NOT CLR_CMAKE_TARGET_HORIZ_MIRROR)
     list(APPEND PLATFORM_SOURCES

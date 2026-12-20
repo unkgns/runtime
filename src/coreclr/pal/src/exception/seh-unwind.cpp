@@ -23,8 +23,12 @@ Abstract:
 #include "pal.h"
 #include <dlfcn.h>
 
+#ifndef TARGET_HORIZ
 #define UNW_LOCAL_ONLY
 #include <libunwind.h>
+#else // !TARGET_HORIZ
+#include "../horiz/unwind-horiz.h"
+#endif // !TARGET_HORIZ
 #else // HOST_UNIX
 
 #include <windows.h>
@@ -43,6 +47,10 @@ Abstract:
 #define PALAPI
 
 #endif // HOST_UNIX
+
+// horiz has no libunwind; its PAL_VirtualUnwind evaluates the DWARF CFI with
+// libgcc's FDE lookup (horiz/unwind-horiz.cpp).
+#ifndef TARGET_HORIZ
 
 #if defined(__APPLE__) && defined(HOST_ARM64) && !defined(HAVE_UNW_AARCH64_X19)
 // MacOS uses ARM64 instead of AARCH64 to describe these registers
@@ -640,6 +648,8 @@ void GetContextPointers(unw_cursor_t *cursor, unw_context_t *unwContext, KNONVOL
 #endif
 }
 
+#endif // !TARGET_HORIZ
+
 #ifndef HOST_WINDOWS
 
 // Frame pointer relative offset of a local containing a pointer to the windows style context of a location
@@ -649,6 +659,7 @@ int g_hardware_exception_context_locvar_offset = 0;
 // where an activation signal interrupted the thread.
 int g_inject_activation_context_locvar_offset = 0;
 
+#ifndef TARGET_HORIZ
 BOOL PAL_VirtualUnwind(CONTEXT *context, KNONVOLATILE_CONTEXT_POINTERS *contextPointers)
 {
     int st;
@@ -774,6 +785,37 @@ BOOL PAL_VirtualUnwind(CONTEXT *context, KNONVOLATILE_CONTEXT_POINTERS *contextP
     }
     return TRUE;
 }
+#else // !TARGET_HORIZ
+
+static_assert(offsetof(CONTEXT, X) == offsetof(HorizUnwindContext, X), "HorizUnwindContext must match CONTEXT");
+static_assert(offsetof(CONTEXT, Fp) == offsetof(HorizUnwindContext, Fp), "HorizUnwindContext must match CONTEXT");
+static_assert(offsetof(CONTEXT, Lr) == offsetof(HorizUnwindContext, Lr), "HorizUnwindContext must match CONTEXT");
+static_assert(offsetof(CONTEXT, Sp) == offsetof(HorizUnwindContext, Sp), "HorizUnwindContext must match CONTEXT");
+static_assert(offsetof(CONTEXT, Pc) == offsetof(HorizUnwindContext, Pc), "HorizUnwindContext must match CONTEXT");
+static_assert(offsetof(CONTEXT, V) == offsetof(HorizUnwindContext, V), "HorizUnwindContext must match CONTEXT");
+
+static_assert(offsetof(KNONVOLATILE_CONTEXT_POINTERS, X19) == offsetof(HorizUnwindSavedLocations, X19ToX28), "HorizUnwindSavedLocations must match KNONVOLATILE_CONTEXT_POINTERS");
+static_assert(offsetof(KNONVOLATILE_CONTEXT_POINTERS, Fp) == offsetof(HorizUnwindSavedLocations, Fp), "HorizUnwindSavedLocations must match KNONVOLATILE_CONTEXT_POINTERS");
+static_assert(offsetof(KNONVOLATILE_CONTEXT_POINTERS, Lr) == offsetof(HorizUnwindSavedLocations, Lr), "HorizUnwindSavedLocations must match KNONVOLATILE_CONTEXT_POINTERS");
+static_assert(offsetof(KNONVOLATILE_CONTEXT_POINTERS, D8) == offsetof(HorizUnwindSavedLocations, D8ToD15), "HorizUnwindSavedLocations must match KNONVOLATILE_CONTEXT_POINTERS");
+
+BOOL PAL_VirtualUnwind(CONTEXT *context, KNONVOLATILE_CONTEXT_POINTERS *contextPointers)
+{
+    // The PC of a frame that caused a hardware exception is the faulting
+    // instruction rather than a return address, so it is looked up as is.
+    bool exactPc = (context->ContextFlags & CONTEXT_EXCEPTION_ACTIVE) != 0;
+
+    if (!horizcfi::HorizVirtualUnwindCfi((HorizUnwindContext*)context, exactPc, (HorizUnwindSavedLocations*)contextPointers))
+    {
+        return FALSE;
+    }
+
+    context->ContextFlags &= ~CONTEXT_EXCEPTION_ACTIVE;
+    context->ContextFlags |= CONTEXT_UNWOUND_TO_CALL;
+
+    return TRUE;
+}
+#endif // !TARGET_HORIZ
 
 struct ExceptionRecords
 {
