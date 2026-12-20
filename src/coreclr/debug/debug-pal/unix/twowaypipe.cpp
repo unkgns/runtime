@@ -15,6 +15,9 @@
 // true - success, false - failure (use GetLastError() for more details)
 bool TwoWayPipe::CreateServer(const ProcessDescriptor& pd)
 {
+#ifdef TARGET_HORIZ
+    return false;
+#endif
     _ASSERTE(m_state == NotInitialized);
     if (m_state != NotInitialized)
         return false;
