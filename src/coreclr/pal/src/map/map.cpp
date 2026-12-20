@@ -467,7 +467,12 @@ CorUnix::InternalCreateFileMapping(
             // information, though...
             //
 
+#ifdef TARGET_HORIZ
+            // libnx/libounce's fcntl does not duplicate descriptors; there is no exec either
+            UnixFd = dup(pFileLocalData->unix_fd);
+#else
             UnixFd = fcntl(pFileLocalData->unix_fd, F_DUPFD_CLOEXEC, 0); // dup, but with CLOEXEC
+#endif
             if (-1 == UnixFd)
             {
                 ERROR( "Unable to duplicate the Unix file descriptor!\n" );
@@ -921,6 +926,20 @@ CorUnix::InternalMapViewOfFile(
 
     minipal_mutex_enter(&mapping_critsec);
 
+#ifdef TARGET_HORIZ
+    if (pProcessLocalData->UnixFd != -1)
+    {
+        palError = ERROR_NOT_SUPPORTED;
+        goto InternalMapViewOfFileLeaveCriticalSection;
+    }
+
+    if (posix_memalign(&pvBaseAddress, GetVirtualPageSize(), dwNumberOfBytesToMap) != 0 || pvBaseAddress == NULL)
+    {
+        palError = ERROR_NOT_ENOUGH_MEMORY;
+        goto InternalMapViewOfFileLeaveCriticalSection;
+    }
+    memset(pvBaseAddress, 0, dwNumberOfBytesToMap);
+#else
     if (FILE_MAP_COPY == dwDesiredAccess)
     {
         int flags = MAP_PRIVATE;
@@ -1024,6 +1043,7 @@ CorUnix::InternalMapViewOfFile(
             goto InternalMapViewOfFileLeaveCriticalSection;
         }
     }
+#endif // TARGET_HORIZ
 
     if (MAP_FAILED == pvBaseAddress
 #if ONE_SHARED_MAPPING_PER_FILEREGION_PER_PROCESS
@@ -1099,11 +1119,15 @@ CorUnix::InternalMapViewOfFile(
 
         if (NO_ERROR != palError)
         {
+#ifdef TARGET_HORIZ
+            free(pvBaseAddress);
+#else
             if (-1 == munmap(pvBaseAddress, dwNumberOfBytesToMap))
             {
                 ERROR("Unable to unmap the file. Expect trouble.\n");
                 goto InternalMapViewOfFileLeaveCriticalSection;
             }
+#endif
         }
     }
 
@@ -1156,6 +1180,8 @@ CorUnix::InternalUnmapViewOfFile(
 #if ONE_SHARED_MAPPING_PER_FILEREGION_PER_PROCESS
     NativeMapHolderRelease(pThread, pView->pNMHolder);
     pView->pNMHolder = NULL;
+#elif defined(TARGET_HORIZ)
+    free((LPVOID)lpBaseAddress);
 #else
     if (-1 == munmap((LPVOID)lpBaseAddress, pView->NumberOfBytesToMap))
     {
@@ -1830,6 +1856,9 @@ static LONG NativeMapHolderRelease(CPalThread *pThread, NativeMapHolder * thisNM
     LONG ret = InterlockedDecrement(&thisNMH->ref_count);
     if (ret == 0)
     {
+#ifdef TARGET_HORIZ
+        free(thisNMH->address);
+#else
         if (-1 == munmap(thisNMH->address, thisNMH->size))
         {
             ASSERT( "Unable to unmap memory. Error=%s.\n",
@@ -1840,6 +1869,7 @@ static LONG NativeMapHolderRelease(CPalThread *pThread, NativeMapHolder * thisNM
             TRACE( "Successfully unmapped %p (size=%lu)\n",
                    thisNMH->address, (unsigned long)thisNMH->size);
         }
+#endif
         free (thisNMH);
     }
     else if (ret < 0)
@@ -1853,6 +1883,30 @@ static LONG NativeMapHolderRelease(CPalThread *pThread, NativeMapHolder * thisNM
 }
 
 #endif // ONE_SHARED_MAPPING_PER_FILEREGION_PER_PROCESS
+
+#ifdef TARGET_HORIZ
+
+void * MAPMapPEFile(HANDLE hFile, off_t offset)
+{
+    (void)hFile;
+    (void)offset;
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return NULL;
+}
+
+BOOL MAPUnmapPEFile(LPCVOID lpAddress)
+{
+    (void)lpAddress;
+    return FALSE;
+}
+
+BOOL MAPMarkSectionAsNotNeeded(LPCVOID lpAddress)
+{
+    (void)lpAddress;
+    return TRUE;
+}
+
+#else // !TARGET_HORIZ
 
 // Record a mapping in the MappedViewList list.
 // This call assumes the mapping_critsec has already been taken.
@@ -2587,3 +2641,5 @@ BOOL MAPMarkSectionAsNotNeeded(LPCVOID lpAddress)
     TRACE_(LOADER)("MAPMarkSectionAsNotNeeded returning %d\n", retval);
     return retval;
 }
+
+#endif // TARGET_HORIZ

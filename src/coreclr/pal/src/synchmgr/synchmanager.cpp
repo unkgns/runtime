@@ -22,6 +22,7 @@ SET_DEFAULT_DEBUG_CHANNEL(SYNC); // some headers have code with asserts, so do t
 
 #include "synchmanager.hpp"
 #include "pal/file.hpp"
+#include "pal/utils.h"
 
 #include <sys/types.h>
 #include <sys/time.h>
@@ -557,11 +558,13 @@ namespace CorUnix
         // implementation for a named mutex (see NamedMutexProcessData::NamedMutexProcessData()), under the shared memory
         // manager's process lock, CreateMutex is called, which acquires the PAL synchronization manager's synch lock. The same
         // lock order needs to be maintained here to avoid a deadlock.
+#ifndef TARGET_HORIZ
         bool abandonNamedMutexes = pSynchInfo->OwnsAnyNamedMutex();
         if (abandonNamedMutexes)
         {
             SharedMemoryManager::AcquireCreationDeletionProcessLock();
         }
+#endif
 
         // Local lock
         AcquireLocalSynchLock(pthrCurrent);
@@ -598,6 +601,7 @@ namespace CorUnix
             pSynchManager->m_cacheOwnedObjectsListNodes.Add(pthrCurrent, poolnItem);
         }
 
+#ifndef TARGET_HORIZ
         if (abandonNamedMutexes)
         {
             // Abandon owned named mutexes
@@ -611,6 +615,7 @@ namespace CorUnix
                 processData->Abandon();
             }
         }
+#endif
 
         if (pthrTarget != pthrCurrent)
         {
@@ -645,10 +650,12 @@ namespace CorUnix
         // Unlock
         ReleaseLocalSynchLock(pthrCurrent);
 
+#ifndef TARGET_HORIZ
         if (abandonNamedMutexes)
         {
             SharedMemoryManager::ReleaseCreationDeletionProcessLock();
         }
+#endif
 
         DiscardAllPendingAPCs(pthrCurrent, pthrTarget);
 
@@ -1309,7 +1316,8 @@ namespace CorUnix
             goto I_exit;
         }
 
-#ifndef __wasm__
+#if !defined(__wasm__) && !defined(TARGET_HORIZ)
+        // Only the worker thread reads the process pipe (see PAL_Initialize)
         if (!pSynchManager->CreateProcessPipe())
         {
             ERROR("Unable to create process pipe \n");
@@ -2494,7 +2502,7 @@ namespace CorUnix
               "for process shutdown or thread termination\n");
         while (true)
         {
-            poll(NULL, 0, INFTIM);
+            UTIL_Sleep(INFTIM);
             sched_yield();
         }
 
@@ -2691,6 +2699,7 @@ namespace CorUnix
         minipal_mutex_leave(&s_csMonitoredProcessesLock);
     }
 
+#if !defined(__wasm__) && !defined(TARGET_HORIZ)
     /*++
     Method:
       CPalSynchronizationManager::CreateProcessPipe
@@ -2841,6 +2850,7 @@ namespace CorUnix
 
         return fRet;
     }
+#endif // !__wasm__ && !TARGET_HORIZ
 
     /*++
     Method:
@@ -3111,7 +3121,7 @@ namespace CorUnix
             ERROR("Failed creating thread synchronization mutex [error=%d (%s)]\n", iRet, strerror(iRet));
             if (EAGAIN == iRet && MaxUnavailableResourceRetries >= ++iEagains)
             {
-                poll(NULL, 0, std::min(100,10*iEagains));
+                UTIL_Sleep(std::min(100,10*iEagains));
                 goto Mutex_retry;
             }
             else if (ENOMEM == iRet)
@@ -3137,7 +3147,7 @@ namespace CorUnix
                   "[error=%d (%s)]\n", iRet, strerror(iRet));
             if (EAGAIN == iRet && MaxUnavailableResourceRetries >= ++iEagains)
             {
-                poll(NULL, 0, std::min(100,10*iEagains));
+                UTIL_Sleep(std::min(100,10*iEagains));
                 goto Cond_retry;
             }
             else if (ENOMEM == iRet)
@@ -3236,6 +3246,7 @@ namespace CorUnix
         return poolnItem;
     }
 
+#ifndef TARGET_HORIZ
     void CThreadSynchronizationInfo::AddOwnedNamedMutex(NamedMutexProcessData *processData)
     {
         _ASSERTE(this == &GetCurrentPalThread()->synchronizationInfo);
@@ -3316,6 +3327,7 @@ namespace CorUnix
         _ASSERTE(this == &GetCurrentPalThread()->synchronizationInfo);
         return m_ownedNamedMutexListHead != nullptr;
     }
+#endif // !TARGET_HORIZ
 
 #if SYNCHMGR_SUSPENSION_SAFE_CONDITION_SIGNALING
 
@@ -3408,6 +3420,11 @@ namespace CorUnix
         DWORD * pdwExitCode,
         bool * pfIsActualExitCode)
     {
+#ifdef TARGET_HORIZ
+        *pfIsActualExitCode = false;
+        *pdwExitCode = 0;
+        return dwPid != gPID;
+#endif
         pid_t pidWaitRetval;
         int iStatus;
         bool fRet = false;

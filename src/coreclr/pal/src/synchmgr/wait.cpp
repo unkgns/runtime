@@ -431,6 +431,7 @@ DWORD CorUnix::InternalWaitForMultipleObjectsEx(
             }
         }
     }
+#ifndef TARGET_HORIZ
     else if (ppIPalObjs[0]->GetObjectType()->GetId() == otiNamedMutex)
     {
         SharedMemoryProcessDataHeader *processDataHeader =
@@ -465,6 +466,7 @@ DWORD CorUnix::InternalWaitForMultipleObjectsEx(
         }
         goto WFMOExIntCleanup;
     }
+#endif // !TARGET_HORIZ
 
     if (fWAll)
     {

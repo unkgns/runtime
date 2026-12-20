@@ -62,6 +62,13 @@ SET_DEFAULT_DEBUG_CHANNEL(PROCESS); // some headers have code with asserts, so d
 #include <limits.h>
 #include <vector>
 
+#ifdef TARGET_HORIZ
+#include "horiz_host.h"
+
+// The application may stop the services it started before the process ends
+extern "C" void runtime_exit_pal_terminate(int exitCode) __attribute__((weak));
+#endif // TARGET_HORIZ
+
 #ifdef __linux__
 #include <linux/membarrier.h>
 #include <sys/syscall.h>
@@ -515,7 +522,7 @@ CorUnix::InternalCreateProcess(
     LPPROCESS_INFORMATION lpProcessInformation
     )
 {
-#ifdef TARGET_TVOS
+#if defined(TARGET_TVOS) || defined(TARGET_HORIZ)
     return ERROR_NOT_SUPPORTED;
 #else
     PAL_ERROR palError = NO_ERROR;
@@ -1054,7 +1061,7 @@ InternalCreateProcessExit:
     }
 
     return palError;
-#endif // !TARGET_TVOS
+#endif // !TARGET_TVOS && !TARGET_HORIZ
 }
 
 
@@ -1173,7 +1180,7 @@ ExitProcess(
         WARN("termination already started from another thread; blocking.\n");
         while (true)
         {
-            poll(NULL, 0, INFTIM);
+            UTIL_Sleep(INFTIM);
         }
     }
 
@@ -1311,6 +1318,13 @@ static BOOL PROCEndProcess(HANDLE hProcess, UINT uExitCode, BOOL bTerminateUncon
             ERROR("exit() only supports the lower 8-bits of an exit code. "
                 "status will only see error 0x%x instead of 0x%x.\n", uExitCode & 0xff, uExitCode);
         }
+
+#ifdef TARGET_HORIZ
+        if (runtime_exit_pal_terminate != NULL)
+        {
+            runtime_exit_pal_terminate((int)uExitCode);
+        }
+#endif // TARGET_HORIZ
 
         TerminateCurrentProcessNoExit(bTerminateUnconditionally);
 
@@ -2421,7 +2435,7 @@ PROCCreateCrashDump(
     INT cbErrorMessageBuffer,
     bool serialize)
 {
-#if defined(TARGET_IOS) || defined(TARGET_TVOS)
+#if defined(TARGET_IOS) || defined(TARGET_TVOS) || defined(TARGET_HORIZ)
     return FALSE;
 #else
     _ASSERTE(argv.size() > 0);
@@ -2442,7 +2456,7 @@ PROCCreateCrashDump(
             // The first thread generates the crash info and any other threads are blocked
             while (true)
             {
-                poll(NULL, 0, INFTIM);
+                UTIL_Sleep(INFTIM);
             }
         }
     }
@@ -2779,6 +2793,7 @@ PROCCreateCrashDumpIfEnabled(int signal, siginfo_t* siginfo, bool serialize)
                 argv.push_back(crashThreadArg);
             }
 
+#ifndef TARGET_HORIZ // Horizon have no signals
             if (siginfo != nullptr)
             {
                 signalCodeArg = PROCFormatInt(siginfo->si_code);
@@ -2800,6 +2815,7 @@ PROCCreateCrashDumpIfEnabled(int signal, siginfo_t* siginfo, bool serialize)
                     argv.push_back(signalAddressArg);
                 }
             }
+#endif // !TARGET_HORIZ
 
             argv.push_back(nullptr);
         }
@@ -2886,7 +2902,8 @@ InitializeFlushProcessWriteBuffers()
     }
 #endif
 
-#if defined(TARGET_APPLE) || defined(TARGET_WASM)
+#if defined(TARGET_APPLE) || defined(TARGET_WASM) || defined(TARGET_HORIZ)
+    // horiz pauses and resumes threads via svcSetThreadActivity, which needs no helper page.
     return TRUE;
 #else
     s_helperPage = static_cast<int*>(mmap(0, GetVirtualPageSize(), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
@@ -2916,7 +2933,7 @@ InitializeFlushProcessWriteBuffers()
     }
 
     return status == 0;
-#endif // TARGET_APPLE || TARGET_WASM
+#endif // TARGET_APPLE || TARGET_WASM || TARGET_HORIZ
 }
 
 #define FATAL_ASSERT(e, msg) \
@@ -2940,7 +2957,10 @@ VOID
 PALAPI
 FlushProcessWriteBuffers()
 {
-#ifndef TARGET_WASM
+#if defined(TARGET_HORIZ) && !defined(TARGET_HORIZ_MIRROR)
+    // Pauses and resumes the other threads (horiz/membarrier-horiz.cpp)
+    horiz_flush_process_write_buffers();
+#elif !defined(TARGET_WASM)
 #if defined(__linux__) || HAVE_SYS_MEMBARRIER_H
     if (s_flushUsingMemBarrier)
     {
@@ -3000,7 +3020,7 @@ FlushProcessWriteBuffers()
         CHECK_MACH("vm_deallocate()", machret);
     }
 #endif // TARGET_APPLE
-#endif // !TARGET_WASM
+#endif // (TARGET_HORIZ && !TARGET_HORIZ_MIRROR) / !TARGET_WASM
 }
 
 /*++
@@ -3562,7 +3582,7 @@ CorUnix::TerminateCurrentProcessNoExit(BOOL bTerminateUnconditionally)
         WARN("termination already started from another thread; blocking.\n");
         while (true)
         {
-            poll(NULL, 0, INFTIM);
+            UTIL_Sleep(INFTIM);
         }
     }
 
@@ -3655,6 +3675,10 @@ PROCGetProcessStatus(
        of the exit code. This is all that is required for the PAL spec. */
     TRACE("Looking for status of process; trying wait()");
 
+#ifdef TARGET_HORIZ
+    *pps = PS_DONE;
+    *pdwExitCode = EXIT_FAILURE;
+#else
     while(1)
     {
         /* try to get state of process, using non-blocking call */
@@ -3748,6 +3772,7 @@ PROCGetProcessStatus(
         // Break out of the loop in all cases except EINTR.
         break;
     }
+#endif
 
     // Save the exit code for future reference (waitpid will only work once).
     if(PS_DONE == *pps)

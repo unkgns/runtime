@@ -55,6 +55,7 @@ CObjectType CorUnix::otMutex(
 
 static CAllowedObjectTypes aotMutex(otiMutex);
 
+#ifndef TARGET_HORIZ
 CObjectType CorUnix::otNamedMutex(
                 otiNamedMutex,
                 &SharedMemoryProcessDataHeader::PalObject_Close, // Cleanup routine
@@ -72,6 +73,9 @@ CObjectType CorUnix::otNamedMutex(
 static CAllowedObjectTypes aotNamedMutex(otiNamedMutex);
 
 static PalObjectTypeId anyMutexTypeIds[] = {otiMutex, otiNamedMutex};
+#else
+static PalObjectTypeId anyMutexTypeIds[] = {otiMutex};
+#endif
 static CAllowedObjectTypes aotAnyMutex(anyMutexTypeIds, ARRAY_SIZE(anyMutexTypeIds));
 
 /*++
@@ -119,7 +123,9 @@ PAL_CreateMutexW(
     HANDLE hMutex = NULL;
     PAL_ERROR palError;
     CPalThread *pthr = NULL;
+#ifndef TARGET_HORIZ
     char utf8Name[SHARED_MEMORY_MAX_NAME_CHAR_COUNT + 1];
+#endif
 
     PERF_ENTRY(PAL_CreateMutexW);
     ENTRY("PAL_CreateMutexW(bInitialOwner=%d, lpName=%p (%S), lpSystemCallErrors=%p, dwSystemCallErrorsBufferSize=%d\n",
@@ -144,6 +150,23 @@ PAL_CreateMutexW(
         lpSystemCallErrors[0] = '\0';
     }
 
+#ifdef TARGET_HORIZ
+    if (lpName != nullptr && lpName[0] != W('\0'))
+    {
+        palError = ERROR_NOT_SUPPORTED;
+        goto CreateMutexWExit;
+    }
+
+    palError = InternalCreateMutex(
+        nullptr,
+        pthr,
+        nullptr,
+        bInitialOwner,
+        nullptr,
+        bCurrentUserOnly,
+        &hMutex
+        );
+#else
     if (lpName != nullptr)
     {
         int bytesWritten = WideCharToMultiByte(CP_ACP, 0, lpName, -1, utf8Name, ARRAY_SIZE(utf8Name), nullptr, nullptr);
@@ -175,6 +198,7 @@ PAL_CreateMutexW(
             &hMutex
             );
     }
+#endif
 
 CreateMutexWExit:
     //
@@ -269,8 +293,17 @@ CorUnix::InternalCreateMutex(
         lpName = nullptr;
     }
 
+#ifdef TARGET_HORIZ
+    if (lpName != nullptr)
+    {
+        return ERROR_NOT_SUPPORTED;
+    }
+    CObjectType *ot = &otMutex;
+    CAllowedObjectTypes *aot = &aotMutex;
+#else
     CObjectType *ot = lpName == nullptr ? &otMutex : &otNamedMutex;
     CAllowedObjectTypes *aot = lpName == nullptr ? &aotMutex : &aotNamedMutex;
+#endif
 
     palError = g_pObjectManager->AllocateObject(
         pthr,
@@ -314,6 +347,7 @@ CorUnix::InternalCreateMutex(
             goto InternalCreateMutexExit;
         }
     }
+#ifndef TARGET_HORIZ
     else
     {
         SharedMemoryProcessDataHeader *processDataHeader;
@@ -330,6 +364,7 @@ CorUnix::InternalCreateMutex(
 
         SharedMemoryProcessDataHeader::PalObject_SetProcessDataHeader(pobjMutex, processDataHeader);
     }
+#endif
 
     palError = g_pObjectManager->RegisterObject(
         pthr,
@@ -475,6 +510,7 @@ CorUnix::InternalReleaseMutex(
             goto InternalReleaseMutexExit;
         }
     }
+#ifndef TARGET_HORIZ
     else
     {
         _ASSERTE(objectTypeId == otiNamedMutex);
@@ -492,6 +528,7 @@ CorUnix::InternalReleaseMutex(
             goto InternalReleaseMutexExit;
         }
     }
+#endif
 
 InternalReleaseMutexExit:
 
@@ -603,7 +640,9 @@ PAL_OpenMutexW(
     HANDLE hMutex = NULL;
     PAL_ERROR palError = NO_ERROR;
     CPalThread *pthr = NULL;
+#ifndef TARGET_HORIZ
     char utf8Name[SHARED_MEMORY_MAX_NAME_CHAR_COUNT + 1];
+#endif
 
     PERF_ENTRY(PAL_OpenMutexW);
     ENTRY("PAL_OpenMutexW(lpName=%p (%S), lpSystemCallErrors=%p, dwSystemCallErrorsBufferSize=%d)\n",
@@ -630,6 +669,9 @@ PAL_OpenMutexW(
         lpSystemCallErrors[0] = '\0';
     }
 
+#ifdef TARGET_HORIZ
+    palError = ERROR_NOT_SUPPORTED;
+#else
     {
         int bytesWritten = WideCharToMultiByte(CP_ACP, 0, lpName, -1, utf8Name, ARRAY_SIZE(utf8Name), nullptr, nullptr);
         if (bytesWritten == 0)
@@ -650,6 +692,7 @@ PAL_OpenMutexW(
         SharedMemorySystemCallErrors errors(lpSystemCallErrors, (int)dwSystemCallErrorsBufferSize);
         palError = InternalOpenMutex(&errors, pthr, lpName == nullptr ? nullptr : utf8Name, bCurrentUserOnly, &hMutex);
     }
+#endif
 
 OpenMutexWExit:
     if (NO_ERROR != palError)
@@ -684,6 +727,9 @@ CorUnix::InternalOpenMutex(
     HANDLE *phMutex
     )
 {
+#ifdef TARGET_HORIZ
+    return ERROR_NOT_SUPPORTED;
+#else
     CObjectAttributes oa;
     PAL_ERROR palError = NO_ERROR;
     IPalObject *pobjMutex = NULL;
@@ -774,6 +820,7 @@ InternalOpenMutexExit:
     LOGEXIT("InternalCreateMutex returns %i\n", palError);
 
     return palError;
+#endif
 }
 
 
@@ -813,6 +860,8 @@ DWORD SPINLOCKTryAcquire (LONG * lock)
     return InterlockedCompareExchange(lock, 1, 0);
     // only returns 0 or 1.
 }
+
+#ifndef TARGET_HORIZ
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // MutexHelpers
@@ -1805,3 +1854,5 @@ void NamedMutexProcessData::ActuallyReleaseLock()
     ReleaseMutex(m_processLockHandle);
 #endif // NAMED_MUTEX_USE_PTHREAD_MUTEX
 }
+
+#endif // !TARGET_HORIZ

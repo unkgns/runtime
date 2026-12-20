@@ -170,7 +170,11 @@ extern "C"
 BOOL
 VIRTUALInitialize(bool initializeExecutableMemoryAllocator)
 {
+#ifdef TARGET_HORIZ
+    s_virtualPageSize = 0x1000;
+#else
     s_virtualPageSize = getpagesize();
+#endif
 
     TRACE("Initializing the Virtual Critical Sections. \n");
 
@@ -545,7 +549,11 @@ static LPVOID VIRTUALReserveMemory(
         {
             ASSERT( "Unable to store the structure in the list.\n");
             pthrCurrent->SetLastError( ERROR_INTERNAL_ERROR );
+#ifdef TARGET_HORIZ
+            free( pRetVal );
+#else
             munmap( pRetVal, MemSize );
+#endif
             pRetVal = NULL;
         }
     }
@@ -579,6 +587,26 @@ static LPVOID ReserveVirtualMemory(
 
     TRACE( "Reserving the memory now.\n");
 
+#ifdef TARGET_HORIZ
+    if (lpAddress != nullptr)
+    {
+        pthrCurrent->SetLastError(ERROR_INVALID_ADDRESS);
+        return nullptr;
+    }
+    (void)StartBoundary;
+    (void)fAllocationType;
+
+    LPVOID pRetVal = nullptr;
+    if (posix_memalign(&pRetVal, GetVirtualPageSize(), MemSize) != 0 || pRetVal == nullptr)
+    {
+        ERROR( "Failed due to insufficient memory.\n" );
+        pthrCurrent->SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+
+    memset(pRetVal, 0, MemSize);
+    return pRetVal;
+#else
     // Most platforms will only commit memory if it is dirtied,
     // so this should not consume too much swap space.
     int mmapFlags = MAP_ANON | MAP_PRIVATE;
@@ -650,6 +678,7 @@ static LPVOID ReserveVirtualMemory(
 #endif
 
     return pRetVal;
+#endif // TARGET_HORIZ
 }
 
 /******
@@ -728,18 +757,19 @@ VIRTUALCommitMemory(
 
     TRACE( "Committing the memory now..\n");
 
+#if !defined(TARGET_WASM) && !defined(TARGET_HORIZ)
     nProtect = W32toUnixAccessControl(flProtect);
-
-#ifndef TARGET_WASM
     // Commit the pages
     if (mprotect((void *) StartBoundary, MemSize, nProtect) != 0)
     {
         ERROR("mprotect() failed! Error(%d)=%s\n", errno, strerror(errno));
         goto error;
     }
+#else
+    (void)nProtect;
 #endif
 
-#if defined(MADV_DONTDUMP) && !defined(TARGET_WASM)
+#if defined(MADV_DONTDUMP) && !defined(TARGET_WASM) && !defined(TARGET_HORIZ)
     // Include committed memory in coredump. Any newly allocated memory included by default.
     if (!IsNewMemory)
     {
@@ -750,9 +780,8 @@ VIRTUALCommitMemory(
     pRetVal = (void *) StartBoundary;
     goto done;
 
-#ifndef TARGET_WASM
+#if !defined(TARGET_WASM) && !defined(TARGET_HORIZ)
 error:
-#endif
     if ( flAllocationType & MEM_RESERVE || IsLocallyReserved )
     {
         munmap( pRetVal, MemSize );
@@ -767,6 +796,7 @@ error:
 
     pInformation = NULL;
     pRetVal = NULL;
+#endif // !TARGET_WASM && !TARGET_HORIZ
 done:
 
     LogVaOperation(
@@ -825,7 +855,9 @@ PAL_VirtualReserveFromExecutableMemoryAllocatorWithinRange(
         if (fStoreAllocationInfo && !VIRTUALStoreAllocationInfo((UINT_PTR)address, reservationSize, MEM_RESERVE | MEM_RESERVE_EXECUTABLE, PAGE_NOACCESS))
         {
             ASSERT("Unable to store the structure in the list.\n");
+#ifndef TARGET_HORIZ
             munmap(address, reservationSize);
+#endif
             address = nullptr;
         }
     }
@@ -1059,7 +1091,7 @@ VirtualFree(
 
         // mmap support on emscripten/wasm is very limited and doesn't support location hints
         // (when address is not null)
-#ifndef TARGET_WASM
+#if !defined(TARGET_WASM) && !defined(TARGET_HORIZ)
         // Explicitly calling mmap instead of mprotect here makes it
         // that much more clear to the operating system that we no
         // longer need these pages.
@@ -1090,13 +1122,10 @@ VirtualFree(
             pthrCurrent->SetLastError( ERROR_INTERNAL_ERROR );
             goto VirtualFreeExit;
         }
-#else // TARGET_WASM
-        // We can't decommit the mapping (MAP_FIXED doesn't work in emscripten), and we can't
-        //  MADV_DONTNEED it (madvise doesn't work in emscripten), but we can at least zero
-        //  the memory so that if an attempt is made to reuse it later, the memory will be
-        //  empty as PAL tests expect it to be.
+#else // TARGET_WASM || TARGET_HORIZ
+        // Zero the range so subsequent recommits observe zeroed memory.
         ZeroMemory((LPVOID) StartBoundary, MemSize);
-#endif // TARGET_WASM
+#endif // TARGET_WASM || TARGET_HORIZ
     }
 
     if ( dwFreeType & MEM_RELEASE )
@@ -1122,25 +1151,26 @@ VirtualFree(
         TRACE( "Releasing the following memory %d to %d.\n",
                pMemoryToBeReleased->startBoundary, pMemoryToBeReleased->memSize );
 
+#ifdef TARGET_HORIZ
+        free( (LPVOID)pMemoryToBeReleased->startBoundary );
+#else
         if ( munmap( (LPVOID)pMemoryToBeReleased->startBoundary,
-                     pMemoryToBeReleased->memSize ) == 0 )
-        {
-            if ( VIRTUALReleaseMemory( pMemoryToBeReleased ) == FALSE )
-            {
-                ASSERT( "Unable to remove the PCMI entry from the list.\n" );
-                pthrCurrent->SetLastError( ERROR_INTERNAL_ERROR );
-                bRetVal = FALSE;
-                goto VirtualFreeExit;
-            }
-            pMemoryToBeReleased = NULL;
-        }
-        else
+                     pMemoryToBeReleased->memSize ) != 0 )
         {
             ASSERT( "Unable to unmap the memory, munmap() returned an abnormal value.\n" );
             pthrCurrent->SetLastError( ERROR_INTERNAL_ERROR );
             bRetVal = FALSE;
             goto VirtualFreeExit;
         }
+#endif
+        if ( VIRTUALReleaseMemory( pMemoryToBeReleased ) == FALSE )
+        {
+            ASSERT( "Unable to remove the PCMI entry from the list.\n" );
+            pthrCurrent->SetLastError( ERROR_INTERNAL_ERROR );
+            bRetVal = FALSE;
+            goto VirtualFreeExit;
+        }
+        pMemoryToBeReleased = NULL;
     }
 
 VirtualFreeExit:
@@ -1211,11 +1241,11 @@ VirtualProtect(
     }
 
     pEntry = VIRTUALFindRegionInformation( StartBoundary );
-#ifndef TARGET_WASM
+#if !defined(TARGET_WASM) && !defined(TARGET_HORIZ)
     if ( 0 == mprotect( (LPVOID)StartBoundary, MemSize,
                    W32toUnixAccessControl( flNewProtect ) ) )
     {
-#endif // !TARGET_WASM
+#endif // !TARGET_WASM && !TARGET_HORIZ
         /* Reset the access protection. */
         TRACE( "Number of pages to change %d, starting page %d \n",
                NumberOfPagesToChange, OffSet );
@@ -1226,14 +1256,14 @@ VirtualProtect(
          */
         *lpflOldProtect = PAGE_EXECUTE_READWRITE;
 
-#if defined(MADV_DONTDUMP) && !defined(TARGET_WASM)
+#if defined(MADV_DONTDUMP) && !defined(TARGET_WASM) && !defined(TARGET_HORIZ)
         // Include or exclude memory from coredump based on the protection.
         int advise = flNewProtect == PAGE_NOACCESS ? MADV_DONTDUMP : MADV_DODUMP;
         madvise((LPVOID)StartBoundary, MemSize, advise);
 #endif
 
         bRetVal = TRUE;
-#ifndef TARGET_WASM
+#if !defined(TARGET_WASM) && !defined(TARGET_HORIZ)
     }
     else
     {
@@ -1247,7 +1277,7 @@ VirtualProtect(
             SetLastError( ERROR_INVALID_ACCESS );
         }
     }
-#endif // !TARGET_WASM
+#endif // !TARGET_WASM && !TARGET_HORIZ
 ExitVirtualProtect:
     minipal_mutex_leave(&virtual_critsec);
 
@@ -1572,9 +1602,11 @@ void ExecutableMemoryAllocator::Initialize()
 {
     // Enable the executable memory allocator on 64-bit platforms only
     // because 32-bit platforms have limited amount of virtual address space.
-#ifdef HOST_64BIT
+    // On horiz a reservation is backed by memory, and executable memory comes
+    // from the code arena of the double mapper instead.
+#if defined(HOST_64BIT) && !defined(TARGET_HORIZ)
     TryReserveInitialMemory();
-#endif // HOST_64BIT
+#endif // HOST_64BIT && !TARGET_HORIZ
 
 }
 
@@ -1595,6 +1627,7 @@ void ExecutableMemoryAllocator::TryReserveInitialMemory()
 
     int32_t sizeOfAllocation = MaxExecutableMemorySizeNearCoreClr;
     int32_t initialReserveLimit = -1;
+#ifndef TARGET_HORIZ // no resource limits on Horizon
     rlimit addressSpaceLimit;
     if ((getrlimit(RLIMIT_AS, &addressSpaceLimit) == 0) && (addressSpaceLimit.rlim_cur != RLIM_INFINITY))
     {
@@ -1616,6 +1649,7 @@ void ExecutableMemoryAllocator::TryReserveInitialMemory()
             sizeOfAllocation = initialReserveLimit;
         }
     }
+#endif // !TARGET_HORIZ
 #if defined(TARGET_ARM) || defined(TARGET_ARM64)
     // Smaller steps on ARM because we try hard finding a spare memory in a 128Mb
     // distance from coreclr so e.g. all calls from corelib to coreclr could use relocs

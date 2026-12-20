@@ -1971,7 +1971,7 @@ CorUnix::InternalFlushFileBuffers(
             break;
         }
     } while (NO_ERROR == palError);
-#else // HAVE_FSYNC
+#elif !defined(TARGET_HORIZ) // HAVE_FSYNC
     /* flush all buffers out to disk - there is no way to flush
        an individual file descriptor's buffers out. */
     sync();
@@ -2130,6 +2130,9 @@ CorUnix::InternalCreatePipe(
     DWORD nSize
     )
 {
+#ifdef TARGET_HORIZ
+    return ERROR_NOT_SUPPORTED;
+#endif
     PAL_ERROR palError = NO_ERROR;
     IPalObject *pReadFileObject = NULL;
     IPalObject *pReadRegisteredFile = NULL;

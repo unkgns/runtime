@@ -111,12 +111,21 @@ check_function_exists(futimes HAVE_FUTIMES)
 if(CLR_CMAKE_TARGET_LINUX)
   # sysctl is deprecated on Linux
   set(HAVE_SYSCTL 0)
+elseif(CLR_CMAKE_TARGET_HORIZ)
+  # libnx/libounce's sysctl and poll are calls to the BSD socket service: they know
+  # nothing about the system and only work on sockets
+  set(HAVE_SYSCTL 0)
+  set(HAVE_SYSCTLBYNAME 0)
 else()
   check_function_exists(sysctl HAVE_SYSCTL)
 endif()
 check_function_exists(sysconf HAVE_SYSCONF)
 check_function_exists(gmtime_r HAVE_GMTIME_R)
-check_function_exists(poll HAVE_POLL)
+if(CLR_CMAKE_TARGET_HORIZ)
+  set(HAVE_POLL 0)
+else()
+  check_function_exists(poll HAVE_POLL)
+endif()
 check_function_exists(statvfs HAVE_STATVFS)
 check_function_exists(thread_self HAVE_THREAD_SELF)
 check_function_exists(_lwp_self HAVE__LWP_SELF)
@@ -128,13 +137,17 @@ int main(int argc, char **argv) {
   thread_set_exception_ports(mach_thread_self(), EXC_MASK_BAD_ACCESS, port, EXCEPTION_DEFAULT, MACHINE_THREAD_STATE);
   return 0;
 }" HAVE_MACH_EXCEPTIONS)
-check_cxx_source_compiles("
+if(CLR_CMAKE_TARGET_HORIZ)
+  set(HAVE_SIGALTSTACK 0)
+else()
+  check_cxx_source_compiles("
 #include <signal.h>
 #include <stdlib.h>
 int main(int argc, char **argv) {
   sigaltstack(NULL, NULL);
   return 0;
 }" HAVE_SIGALTSTACK)
+endif()
 check_function_exists(vm_allocate HAVE_VM_ALLOCATE)
 check_function_exists(vm_read HAVE_VM_READ)
 check_function_exists(directio HAVE_DIRECTIO)

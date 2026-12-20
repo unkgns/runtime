@@ -67,6 +67,21 @@ CThreadSuspensionInfo::InternalSuspendNewThreadFromData(
     CPalThread *pThread
     )
 {
+#ifdef TARGET_HORIZ
+    AcquireSuspensionLock(pThread);
+    pThread->suspensionInfo.SetSelfSusp(TRUE);
+    pThread->suspensionInfo.SetBlockingPipe(1);
+    ReleaseSuspensionLock(pThread);
+
+    pThread->SetStartStatus(TRUE);
+    pThread->suspensionInfo.WaitOnResumeSemaphore();
+
+    AcquireSuspensionLock(pThread);
+    pThread->suspensionInfo.SetSelfSusp(FALSE);
+    ReleaseSuspensionLock(pThread);
+
+    return NO_ERROR;
+#endif
     PAL_ERROR palError = NO_ERROR;
 
     AcquireSuspensionLock(pThread);
@@ -275,6 +290,12 @@ CThreadSuspensionInfo::InternalResumeThreadFromData(
     // If there is a blocking pipe on this thread, resume it by writing the wake up code to that pipe.
     if (-1 != pthrTarget->suspensionInfo.GetBlockingPipe())
     {
+#ifdef TARGET_HORIZ
+        pthrTarget->suspensionInfo.SetBlockingPipe(-1);
+        pthrTarget->suspensionInfo.PostOnResumeSemaphore();
+        ReleaseSuspensionLocks(pthrResumer, pthrTarget);
+        goto InternalResumeThreadFromDataExit;
+#endif
         // If write() is interrupted by a signal before writing data,
         // it returns -1 and sets errno to EINTR. In this case, we
         // attempt the write() again.
