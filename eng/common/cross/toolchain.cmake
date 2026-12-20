@@ -1,4 +1,13 @@
-set(CROSS_ROOTFS $ENV{ROOTFS_DIR})
+if(NOT DEFINED CROSS_ROOTFS OR "${CROSS_ROOTFS}" STREQUAL "")
+  set(CROSS_ROOTFS $ENV{ROOTFS_DIR})
+endif()
+
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
+  CROSS_ROOTFS
+  TARGET_ARCH_NAME
+  CLR_HORIZ_VARIANT
+  CLR_HORIZ_LIBNX_DIR
+)
 
 # reset platform variables (e.g. cmake 3.25 sets LINUX=1)
 unset(LINUX)
@@ -8,8 +17,11 @@ unset(ILLUMOS)
 unset(ANDROID)
 unset(TIZEN)
 unset(HAIKU)
+unset(HORIZ)
 
-set(TARGET_ARCH_NAME $ENV{TARGET_BUILD_ARCH})
+if(NOT DEFINED TARGET_ARCH_NAME OR "${TARGET_ARCH_NAME}" STREQUAL "")
+  set(TARGET_ARCH_NAME $ENV{TARGET_BUILD_ARCH})
+endif()
 
 file(GLOB OPENBSD_PROBE "${CROSS_ROOTFS}/etc/signify/openbsd-*.pub")
 
@@ -25,6 +37,23 @@ elseif(EXISTS ${CROSS_ROOTFS}/usr/platform/i86pc)
 elseif(EXISTS ${CROSS_ROOTFS}/boot/system/develop/headers/config/HaikuConfig.h)
   set(CMAKE_SYSTEM_NAME Haiku)
   set(HAIKU 1)
+elseif(EXISTS ${CROSS_ROOTFS}/libnx/include/switch.h OR EXISTS ${CROSS_ROOTFS}/libounce/include/switch.h)
+  # ROOTFS_DIR points at a devkitPro installation (Switch 1 libnx or Switch 2 libounce)
+  set(CMAKE_SYSTEM_NAME Horiz)
+  set(HORIZ 1)
+  if(NOT DEFINED CLR_HORIZ_VARIANT OR "${CLR_HORIZ_VARIANT}" STREQUAL "")
+    set(CLR_HORIZ_VARIANT "nx")
+  endif()
+  if(NOT CLR_HORIZ_VARIANT STREQUAL "nx" AND NOT CLR_HORIZ_VARIANT STREQUAL "ounce")
+    message(FATAL_ERROR "Unsupported CLR_HORIZ_VARIANT '${CLR_HORIZ_VARIANT}'; expected 'nx' or 'ounce'")
+  endif()
+  if(NOT DEFINED CLR_HORIZ_LIBNX_DIR OR "${CLR_HORIZ_LIBNX_DIR}" STREQUAL "")
+    if(CLR_HORIZ_VARIANT STREQUAL "ounce")
+      set(CLR_HORIZ_LIBNX_DIR "${CROSS_ROOTFS}/libounce")
+    else()
+      set(CLR_HORIZ_LIBNX_DIR "${CROSS_ROOTFS}/libnx")
+    endif()
+  endif()
 else()
   set(CMAKE_SYSTEM_NAME Linux)
   set(LINUX 1)
@@ -58,6 +87,8 @@ elseif(TARGET_ARCH_NAME STREQUAL "arm64")
     if(TIZEN)
       set(TIZEN_TOOLCHAIN "aarch64-tizen-linux-gnu")
     endif()
+  elseif(HORIZ)
+    set(TOOLCHAIN "aarch64-none-elf")
   elseif(FREEBSD)
     set(TOOLCHAIN "aarch64-unknown-freebsd14")
   elseif(OPENBSD)
@@ -161,6 +192,14 @@ if(TIZEN)
   endif()
   include_directories(SYSTEM ${TIZEN_TOOLCHAIN_PATH}/include/c++)
   include_directories(SYSTEM ${TIZEN_TOOLCHAIN_PATH}/include/c++/${TIZEN_TOOLCHAIN})
+elseif(HORIZ)
+  # src/native/horiz/include has the POSIX headers that newlib/libounce lack (dlfcn.h, sys/mman.h, ...)
+  include_directories(SYSTEM ${CMAKE_CURRENT_LIST_DIR}/../../../src/native/horiz/include)
+  if(CLR_HORIZ_VARIANT STREQUAL "ounce")
+    include_directories(SYSTEM ${CROSS_ROOTFS}/portlibs/switch2/include)
+  endif()
+  include_directories(SYSTEM ${CLR_HORIZ_LIBNX_DIR}/include)
+  include_directories(SYSTEM ${CROSS_ROOTFS}/portlibs/switch/include)
 endif()
 
 function(locate_toolchain_exec exec var)
@@ -238,6 +277,33 @@ elseif(HAIKU)
 
     # let CMake set up the correct search paths
     include(Platform/Haiku)
+elseif(HORIZ)
+    set(DEVKITA64 "${CROSS_ROOTFS}/devkitA64")
+    set(CMAKE_SYSTEM_PREFIX_PATH "${DEVKITA64}")
+    if(CLR_HORIZ_VARIANT STREQUAL "ounce")
+        set(CMAKE_FIND_ROOT_PATH "${CROSS_ROOTFS}" "${CROSS_ROOTFS}/portlibs/switch2" "${CROSS_ROOTFS}/portlibs/switch")
+    else()
+        set(CMAKE_FIND_ROOT_PATH "${CROSS_ROOTFS}" "${CROSS_ROOTFS}/portlibs/switch")
+    endif()
+    list(APPEND CMAKE_PROGRAM_PATH "${DEVKITA64}/bin" "${CROSS_ROOTFS}/tools/bin")
+
+    locate_toolchain_exec(gcc CMAKE_C_COMPILER)
+    locate_toolchain_exec(g++ CMAKE_CXX_COMPILER)
+    locate_toolchain_exec(gcc-ar CMAKE_AR)
+
+    # Horizon applications are single static PIE executables. Link them the way
+    # devkitPro does, so that configure checks see the POSIX functions that
+    # libnx/libounce implements (sockets, poll, ...) and none of the ones it does not.
+    set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS FALSE)
+    set(ENV{DEVKITPRO} "${CROSS_ROOTFS}") # read by switch.specs
+    set(CMAKE_EXE_LINKER_FLAGS_INIT "-specs=${CLR_HORIZ_LIBNX_DIR}/switch.specs")
+    if(CLR_HORIZ_VARIANT STREQUAL "ounce")
+        set(HORIZ_LINK_LIBS "-L${CROSS_ROOTFS}/portlibs/switch2/lib -L${CLR_HORIZ_LIBNX_DIR}/lib -lkaihen -lnx")
+    else()
+        set(HORIZ_LINK_LIBS "-L${CLR_HORIZ_LIBNX_DIR}/lib -lnx")
+    endif()
+    set(CMAKE_C_STANDARD_LIBRARIES "${CMAKE_C_STANDARD_LIBRARIES} ${HORIZ_LINK_LIBS}")
+    set(CMAKE_CXX_STANDARD_LIBRARIES "${CMAKE_CXX_STANDARD_LIBRARIES} ${HORIZ_LINK_LIBS}")
 else()
     set(CMAKE_SYSROOT "${CROSS_ROOTFS}")
 
@@ -305,10 +371,41 @@ endif()
 
 # Specify compile options
 
-if((TARGET_ARCH_NAME MATCHES "^(arm|arm64|armel|armv6|loongarch64|ppc64le|riscv64|s390x|x64|x86)$" AND NOT ANDROID AND NOT FREEBSD AND NOT OPENBSD) OR ILLUMOS OR HAIKU)
+if((TARGET_ARCH_NAME MATCHES "^(arm|arm64|armel|armv6|loongarch64|ppc64le|riscv64|s390x|x64|x86)$" AND NOT ANDROID AND NOT FREEBSD AND NOT OPENBSD) OR ILLUMOS OR HAIKU OR HORIZ)
   set(CMAKE_C_COMPILER_TARGET ${TOOLCHAIN})
   set(CMAKE_CXX_COMPILER_TARGET ${TOOLCHAIN})
   set(CMAKE_ASM_COMPILER_TARGET ${TOOLCHAIN})
+endif()
+
+if(HORIZ)
+  # Code generation settings of the devkitPro Switch platform (Switch 1 nx / Switch 2 ounce).
+  # The runtime is linked into a static executable, so thread locals use the
+  # local-exec model. The build adds -fPIC after these flags, which would select
+  # TLS descriptors, and GCC generates wrong code for those with -mtp=soft.
+  if(CLR_HORIZ_VARIANT STREQUAL "ounce")
+    set(HORIZ_SWITCH2_CPU "-mcpu=cortex-a78c+crypto")
+    if(EXISTS "${CLR_HORIZ_LIBNX_DIR}/switch2_cpu.mk")
+      file(STRINGS "${CLR_HORIZ_LIBNX_DIR}/switch2_cpu.mk" _switch2_cpu_lines REGEX "^SWITCH2_CPU[ \t]*:=[ \t]*")
+      if(_switch2_cpu_lines)
+        list(GET _switch2_cpu_lines 0 _switch2_cpu_line)
+        string(REGEX REPLACE "^SWITCH2_CPU[ \t]*:=[ \t]*" "" HORIZ_SWITCH2_CPU "${_switch2_cpu_line}")
+        string(STRIP "${HORIZ_SWITCH2_CPU}" HORIZ_SWITCH2_CPU)
+      endif()
+    endif()
+    set(HORIZ_FLAGS "${HORIZ_SWITCH2_CPU} -mtp=soft -fPIE -ftls-model=local-exec -D__SWITCH__ -D__SWITCH2__")
+  else()
+    if(NOT DEFINED CLR_HORIZ_MARCH)
+      set(CLR_HORIZ_MARCH "armv8-a+crc+crypto")
+    endif()
+    if(NOT DEFINED CLR_HORIZ_MTUNE)
+      set(CLR_HORIZ_MTUNE "cortex-a57")
+    endif()
+    list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CLR_HORIZ_MARCH CLR_HORIZ_MTUNE)
+    set(HORIZ_FLAGS "-march=${CLR_HORIZ_MARCH} -mtune=${CLR_HORIZ_MTUNE} -mtp=soft -fPIE -ftls-model=local-exec -D__SWITCH__")
+  endif()
+  set(CMAKE_C_FLAGS_INIT "${HORIZ_FLAGS}")
+  set(CMAKE_CXX_FLAGS_INIT "${HORIZ_FLAGS}")
+  set(CMAKE_ASM_FLAGS_INIT "${HORIZ_FLAGS}")
 endif()
 
 if(TARGET_ARCH_NAME MATCHES "^(arm|armel)$")
