@@ -749,8 +749,13 @@ int32_t SystemNative_FSync(intptr_t fd)
 int32_t SystemNative_FLock(intptr_t fd, int32_t operation)
 {
     int32_t result;
-#if !defined(TARGET_WASI)
+#if !defined(TARGET_WASI) && !defined(TARGET_HORIZ)
     while ((result = flock(ToFileDescriptor(fd), operation)) < 0 && errno == EINTR);
+#elif defined(TARGET_HORIZ)
+    // Horizon has no file locks
+    (void)fd;
+    (void)operation;
+    result = 0;
 #else /* TARGET_WASI */
     result = EINTR;
 #endif /* TARGET_WASI */
@@ -804,7 +809,7 @@ int32_t SystemNative_SymLink(const char* target, const char* linkPath)
 
 void SystemNative_GetDeviceIdentifiers(uint64_t dev, uint32_t* majorNumber, uint32_t* minorNumber)
 {
-#if !defined(TARGET_WASI)
+#if !defined(TARGET_WASI) && !defined(TARGET_HORIZ)
     dev_t castedDev = (dev_t)dev;
     *majorNumber = (uint32_t)major(castedDev);
     *minorNumber = (uint32_t)minor(castedDev);
@@ -817,7 +822,7 @@ void SystemNative_GetDeviceIdentifiers(uint64_t dev, uint32_t* majorNumber, uint
 
 int32_t SystemNative_MkNod(const char* pathName, uint32_t mode, uint32_t major, uint32_t minor)
 {
-#if !defined(TARGET_WASI)
+#if !defined(TARGET_WASI) && !defined(TARGET_HORIZ)
     dev_t dev = (dev_t)makedev(major, minor);
 
     int32_t result;
@@ -830,10 +835,15 @@ int32_t SystemNative_MkNod(const char* pathName, uint32_t mode, uint32_t major, 
 
 int32_t SystemNative_MkFifo(const char* pathName, uint32_t mode)
 {
-#if !defined(TARGET_WASI)
+#if !defined(TARGET_WASI) && !defined(TARGET_HORIZ)
     int32_t result;
     while ((result = mkfifo(pathName, (mode_t)mode)) < 0 && errno == EINTR);
     return result;
+#elif defined(TARGET_HORIZ)
+    (void)pathName;
+    (void)mode;
+    errno = ENOTSUP;
+    return -1;
 #else /* TARGET_WASI */
     return EINTR;
 #endif /* TARGET_WASI */
@@ -983,6 +993,30 @@ void* SystemNative_MMap(void* address,
         return NULL;
     }
 
+#ifdef TARGET_HORIZ
+    (void)offset;
+    if (ToFileDescriptorUnchecked(fd) != -1)
+    {
+        errno = ENODEV;
+        return NULL;
+    }
+    if (address != NULL || (flags & MAP_ANONYMOUS) == 0 || (flags & MAP_FIXED) != 0)
+    {
+        errno = ENOTSUP;
+        return NULL;
+    }
+
+    size_t allocSize = (size_t)length != 0 ? (size_t)length : 1;
+    void* ret = NULL;
+    int err = posix_memalign(&ret, 4096, allocSize);
+    if (err != 0 || ret == NULL)
+    {
+        errno = err != 0 ? err : ENOMEM;
+        return NULL;
+    }
+    memset(ret, 0, allocSize);
+    return ret;
+#else
     // Use ToFileDescriptorUnchecked to allow -1 to be passed for the file descriptor, since managed code explicitly uses -1
     void* ret =
 #if HAVE_MMAP64
@@ -1004,6 +1038,7 @@ void* SystemNative_MMap(void* address,
 
     assert(ret != NULL);
     return ret;
+#endif
 }
 
 int32_t SystemNative_MUnmap(void* address, uint64_t length)
@@ -1014,7 +1049,17 @@ int32_t SystemNative_MUnmap(void* address, uint64_t length)
         return -1;
     }
 
+#ifdef TARGET_HORIZ
+    if (address == NULL)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    free(address);
+    return 0;
+#else
     return munmap(address, (size_t)length);
+#endif
 }
 
 int32_t SystemNative_MProtect(void* address, uint64_t length, int32_t protection)
@@ -1026,8 +1071,17 @@ int32_t SystemNative_MProtect(void* address, uint64_t length, int32_t protection
     }
 
     protection = ConvertMMapProtection(protection);
-
+#ifdef TARGET_HORIZ
+    (void)address;
+    if (protection == -1)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+#else
     return mprotect(address, (size_t)length, protection);
+#endif
 }
 
 int32_t SystemNative_MAdvise(void* address, uint64_t length, int32_t advice)
@@ -1041,7 +1095,7 @@ int32_t SystemNative_MAdvise(void* address, uint64_t length, int32_t advice)
     switch (advice)
     {
         case PAL_MADV_DONTFORK:
-#if defined(MADV_DONTFORK) && !defined(TARGET_WASI)
+#if defined(MADV_DONTFORK) && !defined(TARGET_WASI) && !defined(TARGET_HORIZ)
             return madvise(address, (size_t)length, MADV_DONTFORK);
 #else
             (void)address, (void)length, (void)advice;
@@ -1072,7 +1126,10 @@ int32_t SystemNative_MSync(void* address, uint64_t length, int32_t flags)
         return -1;
     }
 
-#if !defined(TARGET_WASI)
+#if defined(TARGET_HORIZ)
+    (void)address;
+    return 0;
+#elif !defined(TARGET_WASI)
     return msync(address, (size_t)length, flags);
 #else
     return -1;
@@ -1084,8 +1141,14 @@ int64_t SystemNative_SysConf(int32_t name)
     switch (name)
     {
         case PAL_SC_CLK_TCK:
+#ifdef TARGET_HORIZ
+            return 100;
+#endif
             return sysconf(_SC_CLK_TCK);
         case PAL_SC_PAGESIZE:
+#ifdef TARGET_HORIZ
+            return 4096;
+#endif
             return sysconf(_SC_PAGESIZE);
         default:
             break; // fall through to error
@@ -1218,9 +1281,9 @@ int32_t SystemNative_RmDir(const char* path)
 
 void SystemNative_Sync(void)
 {
-#if !defined(TARGET_WASI)
+#if !defined(TARGET_WASI) && !defined(TARGET_HORIZ)
     sync();
-#endif /* TARGET_WASI */
+#endif /* !TARGET_WASI && !TARGET_HORIZ */
 }
 
 int32_t SystemNative_Write(intptr_t fd, const void* buffer, int32_t bufferSize)
@@ -1726,6 +1789,10 @@ uint32_t SystemNative_GetFileSystemType(intptr_t fd)
 #endif
 #elif defined(TARGET_WASI)
     return EINTR;
+#elif defined(TARGET_HORIZ)
+    // libnx/libounce cannot query the file system of a descriptor
+    (void)fd;
+    return 0;
 #elif !HAVE_NON_LEGACY_STATFS
     int statfsRes;
     struct statvfs statfsArgs;

@@ -153,3 +153,7 @@
 #undef HAVE_STAT64
 #define HAVE_STAT64 0
 #endif
+
+#if defined(TARGET_HORIZ) && !defined(TARGET_HORIZ_MIRROR)
+#include "pal_horiz_compat.h"
+#endif
