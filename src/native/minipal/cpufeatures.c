@@ -492,7 +492,35 @@ int minipal_getcpufeatures(void)
     if (hwCap2 & HWCAP2_SVE2)
         result |= ARM64IntrinsicConstants_Sve2;
 
-#else // !HAVE_AUXV_HWCAP_H
+#elif defined(TARGET_HORIZ)
+
+    // Horizon has no user-mode CPU feature query; report the architectural
+    // extensions enabled for the target variant (Switch 1 Cortex-A57 or
+    // Switch 2 Cortex-A78C).
+#ifdef __ARM_FEATURE_AES
+    result |= ARM64IntrinsicConstants_Aes;
+#endif
+#ifdef __ARM_FEATURE_ATOMICS
+    result |= ARM64IntrinsicConstants_Atomics;
+#endif
+#ifdef __ARM_FEATURE_CRC32
+    result |= ARM64IntrinsicConstants_Crc32;
+#endif
+#ifdef __ARM_FEATURE_DOTPROD
+    result |= ARM64IntrinsicConstants_Dp;
+#endif
+#ifdef __ARM_FEATURE_RCPC
+    result |= ARM64IntrinsicConstants_Rcpc;
+#endif
+#ifdef __ARM_FEATURE_SHA2
+    result |= ARM64IntrinsicConstants_Sha1;
+    result |= ARM64IntrinsicConstants_Sha256;
+#endif
+#ifdef __ARM_FEATURE_QRDMX
+    result |= ARM64IntrinsicConstants_Rdm;
+#endif
+
+#else // !HAVE_AUXV_HWCAP_H && !TARGET_HORIZ
 
 #if HAVE_SYSCTLBYNAME
     int64_t valueFromSysctl = 0;
