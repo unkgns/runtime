@@ -473,7 +473,7 @@ HeapList* HostCodeHeap::InitializeHeapList(CodeHeapRequestInfo *pInfo)
 #if defined(TARGET_64BIT)
     if (pHp->CLRPersonalityRoutine != NULL)
     {
-        ExecutableWriterHolder<BYTE> personalityRoutineWriterHolder(pHp->CLRPersonalityRoutine, 12);
+        ExecutableWriterHolder<BYTE> personalityRoutineWriterHolder(pHp->CLRPersonalityRoutine, JUMP_ALLOCATE_SIZE);
         emitJump(pHp->CLRPersonalityRoutine, personalityRoutineWriterHolder.GetRW(), (void *)ProcessCLRException);
     }
 #endif
@@ -542,7 +542,7 @@ HostCodeHeap::TrackAllocation* HostCodeHeap::AllocFromFreeList(size_t header, si
                     newCurrentWriterHolder.GetRW()->pNext = pCurrent->pNext;
                     newCurrentWriterHolder.GetRW()->size = pCurrent->size - realSize;
 
-                    LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Item changed %p, new size 0x%X\n", this, pNewCurrent, pNewCurrent->size));
+                    LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Item changed %p, new size 0x%X\n", this, pNewCurrent, newCurrentWriterHolder.GetRW()->size));
                     if (pPrevious)
                     {
                         previousWriterHolder.GetRW()->pNext = pNewCurrent;
@@ -579,7 +579,7 @@ void HostCodeHeap::AddToFreeList(TrackAllocation *pBlockToInsert, TrackAllocatio
     }
     CONTRACTL_END;
 
-    LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Add to FreeList [%p, 0x%X]\n", this, pBlockToInsert, pBlockToInsert->size));
+    LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Add to FreeList [%p, 0x%X]\n", this, pBlockToInsert, pBlockToInsertRW->size));
 
     // append to the list in the proper position and coalesce if needed
     if (m_pFreeList)
@@ -600,23 +600,23 @@ void HostCodeHeap::AddToFreeList(TrackAllocation *pBlockToInsert, TrackAllocatio
                     previousWriterHolder.GetRW()->pNext = pBlockToInsert;
                     LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Insert block [%p, 0x%X] -> [%p, 0x%X] -> [%p, 0x%X]\n", this,
                                                                         pPrevious, pPrevious->size,
-                                                                        pBlockToInsert, pBlockToInsert->size,
+                                                                        pBlockToInsert, pBlockToInsertRW->size,
                                                                         pCurrent, pCurrent->size));
                 }
                 else
                 {
                     m_pFreeList = pBlockToInsert;
-                    LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Insert block [%p, 0x%X] to head\n", this, pBlockToInsert, pBlockToInsert->size));
+                    LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Insert block [%p, 0x%X] to head\n", this, pBlockToInsert, pBlockToInsertRW->size));
                 }
 
                 // check for coalescing
-                if ((BYTE*)pBlockToInsert + pBlockToInsert->size == (BYTE*)pCurrent)
+                if ((BYTE*)pBlockToInsert + pBlockToInsertRW->size == (BYTE*)pCurrent)
                 {
                     // coalesce with next
                     LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Coalesce block [%p, 0x%X] with [%p, 0x%X] - new size 0x%X\n", this,
-                                                                        pBlockToInsert, pBlockToInsert->size,
+                                                                        pBlockToInsert, pBlockToInsertRW->size,
                                                                         pCurrent, pCurrent->size,
-                                                                        pCurrent->size + pBlockToInsert->size));
+                                                                        pCurrent->size + pBlockToInsertRW->size));
                     pBlockToInsertRW->pNext = pCurrent->pNext;
                     pBlockToInsertRW->size += pCurrent->size;
                 }
@@ -626,10 +626,10 @@ void HostCodeHeap::AddToFreeList(TrackAllocation *pBlockToInsert, TrackAllocatio
                     // coalesce with previous
                     LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Coalesce block [%p, 0x%X] with [%p, 0x%X] - new size 0x%X\n", this,
                                                                         pPrevious, pPrevious->size,
-                                                                        pBlockToInsert, pBlockToInsert->size,
-                                                                        pPrevious->size + pBlockToInsert->size));
-                    previousWriterHolder.GetRW()->pNext = pBlockToInsert->pNext;
-                    previousWriterHolder.GetRW()->size += pBlockToInsert->size;
+                                                                        pBlockToInsert, pBlockToInsertRW->size,
+                                                                        pPrevious->size + pBlockToInsertRW->size));
+                    previousWriterHolder.GetRW()->pNext = pBlockToInsertRW->pNext;
+                    previousWriterHolder.GetRW()->size += pBlockToInsertRW->size;
                 }
 
                 return;
@@ -647,15 +647,15 @@ void HostCodeHeap::AddToFreeList(TrackAllocation *pBlockToInsert, TrackAllocatio
             // coalesce with previous
             LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Coalesce block [%p, 0x%X] with [%p, 0x%X] - new size 0x%X\n", this,
                                                                 pPrevious, pPrevious->size,
-                                                                pBlockToInsert, pBlockToInsert->size,
-                                                                pPrevious->size + pBlockToInsert->size));
-            previousWriterHolder2.GetRW()->size += pBlockToInsert->size;
+                                                                pBlockToInsert, pBlockToInsertRW->size,
+                                                                pPrevious->size + pBlockToInsertRW->size));
+            previousWriterHolder2.GetRW()->size += pBlockToInsertRW->size;
         }
         else
         {
             previousWriterHolder2.GetRW()->pNext = pBlockToInsert;
             LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Insert block [%p, 0x%X] to end after [%p, 0x%X]\n", this,
-                                                                pBlockToInsert, pBlockToInsert->size,
+                                                                pBlockToInsert, pBlockToInsertRW->size,
                                                                 pPrevious, pPrevious->size));
         }
 
@@ -666,7 +666,7 @@ void HostCodeHeap::AddToFreeList(TrackAllocation *pBlockToInsert, TrackAllocatio
     pBlockToInsertRW->pNext = m_pFreeList;
     m_pFreeList = pBlockToInsert;
     LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Insert block [%p, 0x%X] to head\n", this,
-                                                        m_pFreeList, m_pFreeList->size));
+                                                        m_pFreeList, pBlockToInsertRW->size));
 }
 
 void* HostCodeHeap::AllocMemForCode_NoThrow(size_t header, size_t size, DWORD alignment, size_t reserveForJumpStubs)
@@ -772,12 +772,14 @@ HostCodeHeap::TrackAllocation* HostCodeHeap::AllocMemory_NoThrow(size_t header, 
             }
 
             TrackAllocation *pBlockToInsert = (TrackAllocation*)(void*)m_pLastAvailableCommittedAddr;
-            ExecutableWriterHolder<TrackAllocation> blockToInsertWriterHolder(pBlockToInsert, sizeof(TrackAllocation));
+            {
+                ExecutableWriterHolder<TrackAllocation> blockToInsertWriterHolder(pBlockToInsert, sizeof(TrackAllocation));
 
-            blockToInsertWriterHolder.GetRW()->pNext = NULL;
-            blockToInsertWriterHolder.GetRW()->size = sizeToCommit;
-            m_pLastAvailableCommittedAddr += sizeToCommit;
-            AddToFreeList(pBlockToInsert, blockToInsertWriterHolder.GetRW());
+                blockToInsertWriterHolder.GetRW()->pNext = NULL;
+                blockToInsertWriterHolder.GetRW()->size = sizeToCommit;
+                m_pLastAvailableCommittedAddr += sizeToCommit;
+                AddToFreeList(pBlockToInsert, blockToInsertWriterHolder.GetRW());
+            }
             pTracker = AllocFromFreeList(header, size, alignment, reserveForJumpStubs);
             _ASSERTE(pTracker != NULL);
         }
@@ -862,10 +864,13 @@ void HostCodeHeap::FreeMemForCode(void * codeStart)
     LIMITED_METHOD_CONTRACT;
 
     TrackAllocation *pTracker = HostCodeHeap::GetTrackAllocation((TADDR)codeStart);
-    ExecutableWriterHolder<TrackAllocation> trackerWriterHolder(pTracker, sizeof(TrackAllocation));
-    AddToFreeList(pTracker, trackerWriterHolder.GetRW());
+    size_t freedSize = pTracker->size;
+    {
+        ExecutableWriterHolder<TrackAllocation> trackerWriterHolder(pTracker, sizeof(TrackAllocation));
+        AddToFreeList(pTracker, trackerWriterHolder.GetRW());
+    }
 
-    m_ApproximateLargestBlock += pTracker->size;
+    m_ApproximateLargestBlock += freedSize;
 
     m_AllocationCount--;
     LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap released [%p, vt(0x%zx)] - ref count %d\n", this, *(size_t*)this, m_AllocationCount));
