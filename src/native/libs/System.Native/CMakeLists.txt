@@ -1,6 +1,11 @@
 project(System.Native C)
 
 # Horizon has no terminal, signals, child processes, mounts or user accounts.
+# HORIZ_DEVICE gates device-only Horizon OS services such as nn::ssl.
+if (CLR_CMAKE_TARGET_HORIZ AND NOT CLR_CMAKE_TARGET_HORIZ_MIRROR)
+    set(HORIZ_DEVICE 1)
+endif ()
+
 if (NOT CLR_CMAKE_TARGET_MACCATALYST AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS AND NOT CLR_CMAKE_TARGET_WASI AND NOT CLR_CMAKE_TARGET_HORIZ)
     add_definitions(-DHAS_CONSOLE_SIGNALS)
 endif ()
@@ -41,6 +46,9 @@ elseif (CLR_CMAKE_TARGET_HORIZ)
         pal_uid_wasi.c
     )
     list (APPEND NATIVE_SOURCES pal_networking_poll.c)
+    if (HORIZ_DEVICE)
+        list (APPEND NATIVE_SOURCES pal_ssl_horiz.c)
+    endif ()
 else()
     list (APPEND NATIVE_SOURCES
         pal_dynamicload_wasi.c
